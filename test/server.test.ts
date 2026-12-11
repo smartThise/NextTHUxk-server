@@ -10,25 +10,29 @@ const VPN = 'https://webvpn.tsinghua.edu.cn';
 const ID = 'https://id.tsinghua.edu.cn';
 const OAUTH = 'https://oauth.tsinghua.edu.cn';
 const XK = 'https://zhjwxk.cic.tsinghua.edu.cn';
+const XK_MOUNT = '/http/77726476706e69737468656265737421eaff4b8b3f3b2653770bc7b88b5c2d320506b1aec738590a49ba';
+const ID_MOUNT = '/https/77726476706e69737468656265737421f9f30f8834396657761d88e29d51367bcfe7';
 const secret = 'anonymous-fixture';
 const keys = [sm.sm2.generateKeyPairHex(), sm.sm2.generateKeyPairHex()];
 const response = (body: string, headers: Record<string, string> = {}) => new Response(body, { headers: { 'content-type': 'text/html; charset=utf-8', ...headers } });
-const keyPage = (stage: number) => response(`<span id="sm2publicKey">${keys[stage].publicKey}</span>`);
 const landing = '<a href="?p_xnxq=2099-2100-1">本科生选课</a>';
 
 async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, handoff = 'anchor') {
   const requests: URL[] = [];
   let stage = 0;
   let verified = false;
-  let vpnStarted = false;
   let pause = false;
   const fetchUpstream: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
-    requests.push(url);
+    const wire = new URL(String(input));
+    requests.push(wire);
+    const wrappedXk = wire.origin === VPN && wire.pathname.startsWith(XK_MOUNT + '/');
+    const wrappedId = wire.origin === VPN && wire.pathname.startsWith(ID_MOUNT + '/');
+    const mount = wrappedXk ? XK_MOUNT : wrappedId ? ID_MOUNT : '';
+    const url = mount ? new URL((wrappedXk ? XK : ID) + wire.pathname.slice(mount.length) + wire.search) : wire;
     const fields = new URLSearchParams(String(init?.body || ''));
     const headers = new Headers(init?.headers);
     if (url.origin === VPN && url.pathname === '/login') {
-      vpnStarted = true;
+      if (handoff !== 'anchor') return new Response('Unavailable', { status: 503 });
       return new Response(null, { status: 302, headers: { Location: OAUTH + '/start', 'set-cookie': 'vpn_only=mock; Secure; Path=/' } });
     }
     if (url.origin === OAUTH && url.pathname === '/start') {
@@ -36,24 +40,23 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       return new Response(null, { status: 302, headers: { Location: ID + '/form' } });
     }
     if (url.origin === ID && ['/form', '/selection-form'].includes(url.pathname)) {
+      if (wrappedId) assert.doesNotMatch(headers.get('cookie') || '', /direct_id_only=/);
       return response(
-        `<form id="theform" action="/do/off/ui/auth/login/check"><span id="sm2publicKey">${keys[0].publicKey}</span>`
+        `<form id="theform" action="/do/off/ui/auth/login/check"><span id="sm2publicKey">${keys[wrappedId ? 1 : 0].publicKey}</span>`
         + '<input type="hidden" name="_csrf" value="fixture-csrf"><input type="hidden" name="singleLogin" value="true"></form>',
-        { 'set-cookie': 'id_only=mock; Secure; Path=/' },
+        { 'set-cookie': `${wrappedId ? 'wrapped' : 'direct'}_id_only=mock; Secure; Path=${mount}/` },
       );
     }
     if (url.origin === ID && url.pathname.endsWith('/auth/login/check')) {
-      assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
+      if (!wrappedId) assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       assert.equal(fields.get('i_user'), 'fixture-user');
       const encrypted = fields.get('i_pass') || '';
       assert.notEqual(encrypted, secret);
       assert.equal(fields.get('sm2pass'), encrypted);
-      assert.equal(headers.get('origin'), ID);
-      if (!stage) {
-        assert.equal(fields.get('_csrf'), 'fixture-csrf');
-        assert.ok(!fields.has('singleLogin'));
-        assert.match(headers.get('referer') || '', /\/form$|\/selection-form$/);
-      }
+      assert.equal(headers.get('origin'), wire.origin);
+      assert.equal(fields.get('_csrf'), 'fixture-csrf');
+      assert.ok(!fields.has('singleLogin'));
+      assert.match(headers.get('referer') || '', /\/form$|\/selection-form$/);
       assert.equal(sm.sm2.doDecrypt(encrypted.slice(2), keys[stage].privateKey), secret);
       if (handoff === 'rejected-password') {
         return response('<form id="theform"><span id="msg_note">账号或密码错误</span></form><script src="/doubleAuth.bundle.js"></script>');
@@ -63,10 +66,10 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       return response('需要二次认证');
     }
     if (url.origin === ID && url.pathname === '/b/doubleAuth/login') {
-      assert.equal(headers.get('origin'), ID);
+      assert.equal(headers.get('origin'), wire.origin);
       assert.equal(headers.get('x-requested-with'), 'XMLHttpRequest');
       assert.match(headers.get('referer') || '', /\/auth\/login\/check$/);
-      assert.match(headers.get('cookie') || '', /id_only=mock/);
+      assert.match(headers.get('cookie') || '', new RegExp(`${wrappedId ? 'wrapped' : 'direct'}_id_only=mock`));
       if (fields.get('action') === 'FIND_APPROACHES') {
         if (handoff === 'expired-methods') return Response.json({ result: 'error', msg: '未知异常', object: null });
         const object = handoff === 'selection' ? [{ type: 'totp' }] : { hasTotp: true };
@@ -86,7 +89,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       }
       if (handoff === 'incomplete') return response('<p>电子身份服务系统</p>');
       if (verified) return response(`登录成功 <a href="${OAUTH}/unrelated">其他服务</a> <a href="${XK}/welcome">继续选课</a>`);
-      return response(`登录成功 <a href="${VPN}/callback">继续</a>`);
+      return response(`登录成功 <a href="${XK}/welcome?ticket=unrelated">旧链接</a> <a href="${VPN}/callback">继续</a>`);
     }
     if (url.origin === OAUTH && url.pathname === '/exchange' && handoff === 'indirect-ticket') {
       assert.doesNotMatch(headers.get('cookie') || '', /id_only=/);
@@ -96,19 +99,32 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       assert.match(headers.get('cookie') || '', /vpn_only=mock/);
       return response('WebVPN fixture');
     }
+    if (url.origin === VPN && url.pathname === '/wengine-vpn/cookie') {
+      assert.equal(url.searchParams.get('method'), 'get');
+      assert.equal(url.searchParams.get('host'), new URL(XK).hostname);
+      assert.equal(url.searchParams.get('scheme'), 'http');
+      assert.equal(url.searchParams.get('path'), '/xklogin.do');
+      assert.match(headers.get('cookie') || '', /vpn_only=mock/);
+      return new Response('app_init=mock');
+    }
     if (url.origin === XK && url.pathname === '/xklogin.do') {
       if (handoff !== 'anchor') return Response.redirect(ID + '/selection-form');
-      if (!vpnStarted) return new Response('Unavailable', { status: 503 });
-      return keyPage(1);
+      assert.ok(wrappedXk);
+      if (!headers.get('cookie')?.includes('app_init=mock')) {
+        return response('<script>var __vpn_hostname_data="webvpn.tsinghua.edu.cn", __vpn_app_hostname_data="fixture";</script>');
+      }
+      return Response.redirect(VPN + ID_MOUNT + '/selection-form');
     }
     if (url.origin === XK && url.pathname === '/welcome') {
       const page = handoff === 'blank-landing' || handoff === 'indirect-ticket' ? '<title>选课系统</title>' : landing;
-      return response(page, { 'set-cookie': 'school_only=mock; Secure; Path=/' });
+      if (handoff === 'anchor') assert.ok(wrappedXk);
+      return response(page, { 'set-cookie': `school_only=mock; Secure; Path=${mount}/` });
     }
     if (url.origin === XK && url.pathname === '/xkBks.vxkBksXkbBs.do') {
       assert.match(headers.get('cookie') || '', /school_only=mock/);
-      assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=|nx_session=/);
-      assert.equal(headers.get('referer'), XK + url.pathname);
+      assert.doesNotMatch(headers.get('cookie') || '', /(?:direct|wrapped)_id_only=|nx_session=/);
+      if (!wrappedXk) assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
+      assert.equal(headers.get('referer'), wire.origin + wire.pathname);
       if (url.searchParams.get('m') === 'main') {
         return handoff === 'expired' ? Response.redirect(XK + '/') : response(landing);
       }
@@ -123,7 +139,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
         return new Response('too many requests', { status: 429, headers: { 'retry-after': '9' } });
       }
       if (!url.searchParams.has('canonical')) {
-        const canonical = new URL(url);
+        const canonical = new URL(wire);
         canonical.searchParams.set('canonical', '1');
         return Response.redirect(canonical);
       }
@@ -183,6 +199,7 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     assert.equal(requests.length, 0);
     const first = await post('/api/login/start', { userId: 'fixture-user' }).then(r => r.json());
     assert.equal(first.step, 'password');
+    assert.equal(requests[0].href, VPN + '/login?oauth_login=true');
     assert.equal(first.challenge.publicKey, keys[0].publicKey);
     const encrypted = (key: string) => '04' + sm.sm2.doEncrypt(secret, key);
     assert.equal((await post('/api/login', { challengeId: first.challenge.id, password: secret })).status, 400);
@@ -218,7 +235,9 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     const write = await sendChange(origin);
     assert.equal(write.status, 200);
     assert.match(await write.text(), /修改志愿成功/);
-    assert.equal(requests.filter(url => url.pathname === '/xkBks.vxkBksXkbBs.do' && !url.searchParams.has('m')).length, 1);
+    assert.equal(requests.filter(url => url.pathname === XK_MOUNT + '/xkBks.vxkBksXkbBs.do' && !url.searchParams.has('m')).length, 1);
+    assert.ok(!requests.some(url => url.origin === XK));
+    assert.equal(requests.filter(url => url.pathname === '/wengine-vpn/cookie').length, 1);
     assert.equal((await fetch(origin + '/campus/anything.do?m=kkxxSearch', { headers: { Cookie: cookie } })).status, 404);
     assert.equal((await fetch(origin + planPath + '&m=changeZY', { headers: { Cookie: cookie } })).status, 403);
     assert.equal((await fetch(origin + '/api/init', { headers: { Cookie: cookie } })).status, 404);
@@ -275,7 +294,7 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'incompl
         assert.equal(result.semester, '2099-2100-1');
         assert.equal(requests.filter(url => url.pathname === '/welcome').length, 1);
         assert.equal(requests.filter(url => url.pathname === '/xklogin.do').length, 1);
-        assert.ok(!requests.some(url => url.origin === VPN));
+        assert.deepEqual(requests.filter(url => url.origin === VPN).map(url => url.pathname), ['/login']);
         assert.equal(requests.filter(url => url.origin === OAUTH).length, handoff === 'indirect-ticket' ? 1 : 0);
       } else {
         assert.equal(response.status, 502);
