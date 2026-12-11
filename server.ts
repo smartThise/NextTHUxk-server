@@ -3,7 +3,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createCampus, HttpError, newSession, SESSION_WINDOW, type Session } from './campus.ts';
+import { createCampus, HttpError, newSession, SELECTION, SESSION_WINDOW, type Session } from './campus.ts';
 
 // This value only selects a browser storage namespace. The session cookie authorizes HTTP requests.
 function storageScope(userId: string, secret?: string) {
@@ -154,7 +154,14 @@ export function createServer({
         }
         return await sendFile(res, pathname === '/app' ? 'app.html' : 'login.html', 'text/html; charset=utf-8');
       }
-      if (pathname === '/api/status' && method === 'GET') { json(res, 200, authState(session)); return; }
+      if (pathname === '/api/status' && method === 'GET') {
+        const awaitingSelectionCode = session?.step === 'verify' && session.stage === 'selection';
+        json(res, 200, {
+          ...authState(session),
+          ...(awaitingSelectionCode ? { webvpnVerified: session.base !== SELECTION } : {}),
+        });
+        return;
+      }
       if (AUTH_ROUTES.has(pathname)) {
         if (method !== 'POST') throw new HttpError(405, '请求方法不正确。');
         sameOrigin(req);

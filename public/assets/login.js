@@ -18,6 +18,7 @@
   let service = 'selection';
   let verifiedService = '';
   let busy = false;
+  let loginStarted = false;
 
   function message(id, text = '') {
     const target = byId(id);
@@ -67,23 +68,32 @@
 
   function showCode(chosen) {
     method = chosen;
-    const instruction = method === 'totp' ? '输入身份验证器中的当前动态口令。' : '发送验证码后，输入收到的验证码。';
-    show(verification, names[method], verificationNote() + instruction);
+    const instruction = method === 'totp' ? '输入身份验证器里的当前动态口令。' : `通过${method === 'wechat' ? '微信' : '短信'}接收本轮验证码。`;
+    show(verification, verificationTitle(), verificationNote() + instruction);
     sendCode.hidden = method === 'totp';
-    sendCode.textContent = sent.has(method) ? '重新发送' : '发送验证码';
+    sendCode.textContent = sendCodeLabel();
+    byId('verify').textContent = service === 'vpn' ? '验证 WebVPN' : '验证并进入工作台';
     codeInput.value = '';
     codeInput.focus();
   }
 
+  function verificationTitle() {
+    if (service === 'vpn') return '第 1 步：验证 WebVPN';
+    return verifiedService === 'vpn' ? '第 2 步：验证教务选课' : '验证教务选课';
+  }
+
   function verificationNote() {
-    if (service === 'vpn') return '正在验证 WebVPN 登录。';
-    if (verifiedService === 'vpn') return 'WebVPN 已验证。选课系统还需要单独验证一次。';
+    if (service === 'selection' && verifiedService === 'vpn') return 'WebVPN 验证已通过。教务选课要求独立验证。';
     return '';
   }
 
+  function sendCodeLabel() {
+    const context = service === 'vpn' ? ' WebVPN ' : '教务';
+    return `${sent.has(method) ? '重新发送' : '发送'}${context}验证码`;
+  }
+
   function showMethods() {
-    const title = service === 'vpn' ? 'WebVPN 二次认证' : '选课二次认证';
-    show(picker, title, verificationNote() + '请选择验证方式。');
+    show(picker, verificationTitle(), verificationNote() + '请选择验证方式。');
     fields.replaceChildren(...available.map(value => {
       const option = document.createElement('label');
       option.className = 'method-item';
@@ -103,7 +113,7 @@
     if (state.service) service = state.service;
     if (state.step === 'password') {
       if (!password || !state.challenge || !window.sm2?.doEncrypt) throw new Error('认证已中断，请重新登录。');
-      if (continuing) message('status', '校园身份已验证，正在连接选课系统…');
+      if (continuing) message('status', 'WebVPN 验证已通过，正在连接教务选课系统…');
       const ciphertext = '04' + window.sm2.doEncrypt(password, state.challenge.publicKey);
       return advance(await post('/api/login', { challengeId: state.challenge.id, ciphertext }), continuing);
     }
@@ -152,6 +162,7 @@
   form.onsubmit = event => {
     event.preventDefault();
     if (busy) return;
+    loginStarted = true;
     password = passwordInput.value;
     passwordInput.value = '';
     setPasswordVisible(false);
@@ -171,8 +182,8 @@
     void run(sendCode, '发送中…', '正在发送验证码…', async () => {
       await post('/api/2fa/send', { method });
       sent.add(method);
-      sendCode.textContent = '重新发送';
-      message('status', '验证码已发送。');
+      sendCode.textContent = sendCodeLabel();
+      message('status', service === 'vpn' ? 'WebVPN 验证码已发送。' : '教务验证码已发送。');
       codeInput.focus();
     }, error => {
       if (error.restart) restart(error.message);
@@ -183,14 +194,15 @@
   verification.onsubmit = event => {
     event.preventDefault();
     if (busy) return;
-    void run(byId('verify'), '验证中…', '正在验证并连接选课系统…', async () => {
+    const submittedService = service === 'vpn' ? 'WebVPN' : '教务';
+    void run(byId('verify'), '验证中…', `已提交${submittedService}验证码，正在等学校校验…`, async () => {
       const state = await post('/api/2fa', { method, code: codeInput.value.trim() });
       verifiedService = service;
       codeInput.value = '';
       try { await advance(state, true); }
-      catch (error) { restart('验证码已通过。' + error.message); }
+      catch (error) { restart(`${submittedService}验证码已通过。${error.message}`); }
     }, error => {
-      if (error.restart) restart(error.message);
+      if (error.restart) restart(error.message.replace(/^验证码已通过/, `${submittedService}验证码已通过`));
       else {
         message('error', error.message);
         codeInput.select();
@@ -204,4 +216,12 @@
       try { await post('/api/logout', {}); } finally { restart(); }
     }, () => {});
   };
+
+  // Selection verification can finish without the password kept in this page.
+  // Resume it after a reload if the server still holds the pending challenge.
+  void fetch('/api/status').then(reply => reply.ok ? reply.json() : null).then(state => {
+    if (loginStarted || state?.service !== 'selection' || state?.step !== 'verify') return;
+    if (state.webvpnVerified) verifiedService = 'vpn';
+    return advance(state);
+  }).catch(() => {});
 })();

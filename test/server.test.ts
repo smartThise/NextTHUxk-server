@@ -213,6 +213,8 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     assert.equal((await post('/api/login', { challengeId: first.challenge.id, ciphertext: encrypted(second.challenge.publicKey) })).status, 409);
     const selectionOtp = await post('/api/login', { challengeId: second.challenge.id, ciphertext: encrypted(second.challenge.publicKey) }).then(r => r.json());
     assert.deepEqual(selectionOtp, { step: 'verify', challenge: null, methods: ['totp'], service: 'selection' });
+    const resumed = await fetch(origin + '/api/status', { headers: { Cookie: cookie } }).then(r => r.json());
+    assert.deepEqual(resumed, { ...selectionOtp, webvpnVerified: true });
     const ready = await post('/api/2fa', { method: 'totp', code: '123456' }).then(r => r.json());
     assert.equal(ready.step, 'ready');
     assert.equal(ready.semester, '2099-2100-1');
@@ -286,6 +288,8 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'incompl
       }
       assert.equal(verify.step, 'verify');
       assert.equal(verify.service, 'selection');
+      const resumed = await fetch(origin + '/api/status', { headers: { Cookie: cookie } }).then(r => r.json());
+      assert.deepEqual(resumed, { ...verify, webvpnVerified: false });
       const response = await post('/api/2fa', { method: 'totp', code: '123456' });
       const result = await response.json();
       if (['selection', 'blank-landing', 'indirect-ticket'].includes(handoff)) {
