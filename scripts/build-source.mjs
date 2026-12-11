@@ -32,6 +32,7 @@ const files = [
   'worker.ts', 'wrangler.jsonc', 'render.yaml',
   'public/login.html', 'public/app.html', 'public/source.html',
   ...await codeUnder('scripts'), ...await codeUnder('test'),
+  ...await codeUnder('pages'),
   ...await codeUnder('public/assets'), ...await codeUnder('public/workbench'),
 ].sort();
 const digests = Object.fromEntries(await Promise.all(files.map(async file => [file, sha256(await readFile(path.join(root, file)))])));

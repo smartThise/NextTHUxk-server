@@ -25,11 +25,13 @@ npm start
 
 ### Cloudflare Workers 主站
 
-先运行 `npm ci` 和 `npm run build`。配置在 `wrangler.jsonc`，使用 Workers 免费档和 SQLite Durable Objects。将 32 字节随机值做 Base64 编码，保存为 Worker secret `CAMPUS_STATE_KEY`，将 `PUBLIC_ORIGIN` 设为站点的 HTTPS 地址，然后部署 Worker。会话存储使用 AES-GCM 加密，实例重启后可以恢复未过期的会话。超过有效期的会话会在后台清除。
+[主站](https://thuxk.pages.dev/) 通过 Pages Functions 的 `NEXTTHUXK` Service Binding 接入 Worker。连接后仍使用 `thuxk.pages.dev` 访问页面、认证接口与源码。入口代码在 `pages/_worker.js`。
+
+先运行 `npm ci` 和 `npm run build`。Worker 配置在 `wrangler.jsonc`，使用 Workers 免费档和 SQLite Durable Objects。将 32 字节随机值做 Base64 编码，保存为 Worker secret `CAMPUS_STATE_KEY`，将 `PUBLIC_ORIGIN` 设为 Pages 站点的 HTTPS 地址，再部署 Worker。会话存储使用 AES-GCM 加密，实例重启后可以恢复未过期的会话。超过有效期的会话会在后台清除。
 
 ### Render 备用站
 
-`render.yaml` 声明 Free Web Service，默认使用 Render 给出的 HTTPS 地址。Node 进程休眠或重启后需要重新登录。可以用 `PUBLIC_ORIGIN` 覆盖地址，用 `STORAGE_SCOPE_KEY` 保持浏览器中暂存和草稿的账号分区稳定。备用站使用独立会话。
+[备用站](https://nextthuxk-server.onrender.com/) 使用独立会话。`render.yaml` 声明 Free Web Service，默认使用 Render 给出的 HTTPS 地址。Node 进程休眠或重启后需要重新登录。可以用 `PUBLIC_ORIGIN` 覆盖地址，用 `STORAGE_SCOPE_KEY` 保持浏览器中暂存和草稿的账号分区稳定。
 
 ### 其他 Node.js 托管
 
