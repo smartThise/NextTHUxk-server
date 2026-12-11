@@ -133,7 +133,7 @@ export function createServer({
         res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
       }
       if (pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
-        res.writeHead(200, { 'Content-Type': 'text/plain', 'X-NextTHUxk-Auth': 'unified-login' });
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'X-NextTHUxk-Auth': 'unified-status' });
         res.end(method === 'HEAD' ? undefined : 'OK'); return;
       }
       if (method === 'GET' || method === 'HEAD') {
@@ -162,6 +162,7 @@ export function createServer({
           ...authState(session),
           ...(awaitingSelectionCode ? { webvpnVerified: session.base !== SELECTION } : {}),
           ...(canReconnectSelection(session) ? { reconnect: true } : {}),
+          ...(session?.step === 'ready' ? { loginMode: session.route ?? 'existing', verifiedCode: session.verifiedCode === true } : {}),
         });
         return;
       }

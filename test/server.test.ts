@@ -361,6 +361,10 @@ for (const handoff of ['unified-ticket', 'unified-password', 'unified-no-consent
         assert.equal(final.status, 200, final.data.error);
         assert.equal(final.data.step, 'ready');
         assert.equal((await fetch(origin + '/app', { headers: { Cookie: cookie }, redirect: 'manual' })).status, 200);
+        const status = await fetch(origin + '/api/status', { headers: { Cookie: cookie } }).then(r => r.json());
+        assert.equal(status.loginMode, 'unified');
+        assert.equal(status.verifiedCode, true);
+        assert.doesNotMatch(JSON.stringify(status), /fixture-trust|fixture-user/);
       } else {
         assert.equal(final.status, 401);
         assert.match(final.data.error, /仍要求教务独立认证/);
