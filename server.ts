@@ -172,16 +172,19 @@ export function createServer({
         }
         const body = await readJson(req);
         if (pathname === '/api/login/start') {
-          if (typeof body.userId !== 'string' || !/^[a-zA-Z0-9._-]{1,32}$/.test(body.userId) || Object.keys(body).length !== 1) {
+          const { userId, route = 'direct' } = body;
+          if (typeof userId !== 'string' || !/^[a-zA-Z0-9._-]{1,32}$/.test(userId)
+            || Object.keys(body).some(key => key !== 'userId' && key !== 'route')) {
             throw new HttpError(400, '请输入有效的学号或账号。');
           }
+          if (route !== 'direct' && route !== 'webvpn') throw new HttpError(400, '登录方式不正确。');
           if (session?.authBusy) throw new HttpError(409, '上一条登录请求仍在处理。');
           if (session) removeSession(session.id);
           const now = Date.now();
           for (const [id, item] of sessions) if (item.expires <= now) removeSession(id);
           if (sessions.size >= 512) throw new HttpError(503, '会话已满，请稍后再试。', '30');
-          const next = newSession(body.userId);
-          await campus.start(next);
+          const next = newSession(userId);
+          await campus.start(next, route);
           saveSession(next);
           setCookie(res, next.id, SESSION_WINDOW / 1000);
           json(res, 200, authState(next)); return;

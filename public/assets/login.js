@@ -11,6 +11,8 @@
   const backMethods = byId('back-methods');
   const restartButton = byId('restart');
   const reconnectButton = byId('reconnect');
+  const signInButton = byId('sign-in');
+  const webvpnButton = byId('sign-in-webvpn');
   const names = { wechat: '微信验证码', mobile: '手机验证码', totp: '动态口令' };
   const sent = new Set();
   let password = '';
@@ -147,8 +149,9 @@
   async function run(button, loading, progress, action, onError) {
     if (busy) return;
     const label = button.textContent;
+    const controls = new Set([button, signInButton, webvpnButton, sendCode, byId('verify'), restartButton, backMethods]);
     busy = true;
-    for (const control of [button, sendCode, byId('verify'), restartButton, backMethods]) control.disabled = true;
+    for (const control of controls) control.disabled = true;
     button.textContent = loading;
     message('error');
     message('status', progress);
@@ -157,7 +160,7 @@
       message('status');
       onError(error);
     } finally {
-      for (const control of [button, sendCode, byId('verify'), restartButton, backMethods]) control.disabled = false;
+      for (const control of controls) control.disabled = false;
       if (button.textContent === loading) button.textContent = label;
       busy = false;
     }
@@ -178,8 +181,10 @@
     password = passwordInput.value;
     passwordInput.value = '';
     setPasswordVisible(false);
-    void run(byId('sign-in'), '登录中…', '正在连接清华电子身份服务…', async () => {
-      await advance(await post('/api/login/start', { userId: byId('account').value.trim() }));
+    const viaWebVPN = event.submitter === webvpnButton;
+    const button = viaWebVPN ? webvpnButton : signInButton;
+    void run(button, '登录中…', viaWebVPN ? '正在连接 WebVPN…' : '正在连接教务认证…', async () => {
+      await advance(await post('/api/login/start', { userId: byId('account').value.trim(), route: viaWebVPN ? 'webvpn' : 'direct' }));
     }, error => restart(error.message));
   };
 

@@ -300,14 +300,16 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     session.challenge = { id: randomUUID(), publicKey: key };
     session.step = 'password';
   }
-  async function start(session: Session) {
-    try {
+  async function start(session: Session, route: 'direct' | 'webvpn') {
+    if (route === 'webvpn') {
       challenge(session, await follow(session, `${VPN}/login?oauth_login=true`));
+      return;
+    }
+    try {
+      await enterSelection(session, SELECTION);
     } catch (error) {
       if (error instanceof HttpError && error.retryAfter) throw error;
-      // The anonymous gateway is unavailable. Start direct CAS without its pending cookies.
-      session.jar = new CookieJar();
-      await enterSelection(session, SELECTION);
+      throw new HttpError(502, '暂时无法打开教务直连登录，可选择经 WebVPN 登录。');
     }
   }
   async function doubleAuth(session: Session, fields: Record<string, string>) {

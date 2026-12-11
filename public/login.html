@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/assets/login.css">
   <script defer src="/assets/site-notice.js"></script>
   <script defer src="/assets/sm2.js"></script>
-  <script defer src="/assets/login.js?v=selection-reconnect"></script>
+  <script defer src="/assets/login.js?v=direct-selection"></script>
 </head>
 <body>
   <main class="login" aria-labelledby="title">
@@ -43,7 +43,10 @@
           </button>
         </div>
       </div>
-      <button class="primary" id="sign-in" type="submit">登录</button>
+      <div class="actions">
+        <button class="primary" id="sign-in" type="submit">登录教务</button>
+        <button class="outline" id="sign-in-webvpn" type="submit">经 WebVPN 登录</button>
+      </div>
     </form>
 
     <form id="methods-form" hidden>

@@ -111,6 +111,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
     }
     if (url.origin === XK && url.pathname === '/xklogin.do') {
       selectionOpened++;
+      if (handoff === 'direct-unavailable') return new Response('Unavailable', { status: 503 });
       if (handoff === 'recoverable' && selectionOpened > 1) return Response.redirect(XK + '/welcome');
       if (handoff !== 'anchor') return Response.redirect(ID + '/selection-form');
       assert.ok(wrappedXk);
@@ -196,7 +197,7 @@ test('source download matches the displayed checksum and the served plugin scrip
   });
 });
 
-test('fresh login and 2FA bind two encrypted challenges to an isolated session', async () => {
+test('explicit WebVPN login binds each encrypted challenge to its session', async () => {
   await fixture(async (origin, requests) => {
     let cookie = '';
     const post = async (path: string, body: object, suppliedOrigin = origin) => {
@@ -214,7 +215,8 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     assert.equal((await fetch(origin + planPath)).status, 401);
     assert.equal((await post('/api/login/start', { userId: 'fixture-user' }, 'https://unrelated.example')).status, 403);
     assert.equal(requests.length, 0);
-    const first = await post('/api/login/start', { userId: 'fixture-user' }).then(r => r.json());
+    assert.equal((await post('/api/login/start', { userId: 'fixture-user', route: 'invalid' })).status, 400);
+    const first = await post('/api/login/start', { userId: 'fixture-user', route: 'webvpn' }).then(r => r.json());
     assert.equal(first.step, 'password');
     assert.equal(requests[0].href, VPN + '/login?oauth_login=true');
     assert.equal(first.challenge.publicKey, keys[0].publicKey);
@@ -274,6 +276,18 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
   });
 });
 
+test('an unavailable direct login does not start WebVPN without explicit selection', async () => {
+  await fixture(async (origin, requests) => {
+    const response = await fetch(origin + '/api/login/start', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'fixture-user' }),
+    });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /教务直连登录/);
+    assert.deepEqual(requests.map(url => url.href), [XK + '/xklogin.do']);
+  }, 'direct-unavailable');
+});
+
 for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
   test(`handles the ${handoff} authentication response`, async () => {
     await fixture(async (origin, requests) => {
@@ -317,7 +331,8 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepag
         assert.equal(result.semester, '2099-2100-1');
         assert.equal(requests.filter(url => url.pathname === '/welcome').length, 1);
         assert.equal(requests.filter(url => url.pathname === '/xklogin.do').length, 1);
-        assert.deepEqual(requests.filter(url => url.origin === VPN).map(url => url.pathname), ['/login']);
+        assert.ok(!requests.some(url => url.origin === VPN));
+        assert.equal(requests.filter(url => url.pathname === '/b/doubleAuth/login').length, 2);
         assert.equal(requests.filter(url => url.origin === OAUTH).length, handoff === 'indirect-ticket' ? 1 : 0);
       } else {
         assert.equal(response.status, 502);
