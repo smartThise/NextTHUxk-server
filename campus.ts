@@ -41,11 +41,18 @@ export function newSession(userId: string) {
     stage: 'vpn' as 'vpn' | 'selection', step: 'locked' as Step, finger: randomUUID(),
     challenge: null as { id: string; publicKey: string } | null,
     authForm: null as AuthForm | null, otpReferer: '',
+    selectionRecovery: false,
     methods: [] as Method[], base: SELECTION, semester: '', authBusy: false, lastCodeAt: 0,
     pending: 0, nextRequestAt: 0, blockedUntil: 0,
   };
 }
 export type Session = ReturnType<typeof newSession>;
+
+export function canReconnectSelection(session?: Session): boolean {
+  if (!session || session.stage !== 'selection' || session.step !== 'locked') return false;
+  // Older deployments left the verified attempt in this state without a recovery flag.
+  return session.selectionRecovery ?? Boolean(session.otpReferer);
+}
 
 function campusURL(value: string, base?: string): URL {
   const url = new URL(value, base);
@@ -98,7 +105,7 @@ function selectionCallbackBase(url: URL) {
 
 function selectionAuthPage(html: string) {
   const markup = html.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  return /accessDenied|用户登[录陆]超时|id=['"]sm2publicKey['"]|<title[^>]*>[^<]*电子身份服务系统/i.test(markup);
+  return /accessDenied|用户登[录陆]超时|访问内容不存在|id=['"]sm2publicKey['"]|<title[^>]*>[^<]*(?:电子身份服务系统|WebVPN)|\/auth\/login\/checkSingle/i.test(markup);
 }
 
 function selectionHome(html: string) {
@@ -108,6 +115,22 @@ function selectionHome(html: string) {
 function selectionSemester(source: string) {
   const values = [...source.matchAll(/\b(\d{4})-(\d{4})-([123])\b/g)];
   return values.filter(match => Number(match[2]) === Number(match[1]) + 1).map(match => match[0]).sort().at(-1) ?? '';
+}
+
+function currentSemester(now = new Date(Date.now() + 8 * 60 * 60_000)) {
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth() + 1;
+  if (month >= 8) return `${year}-${year + 1}-1`;
+  return `${year - 1}-${year}-${month === 1 ? 1 : 2}`;
+}
+
+function isSelectedCourses(html: string) {
+  return !selectionAuthPage(html) && (/\bgridData\w*\s*=\s*\[/.test(html)
+    || /<table\b[^>]*>[\s\S]*?(?:已选课|课程名称|课号)/i.test(html));
+}
+
+function servletPath(url: URL) {
+  return url.pathname.replace(/;jsessionid=[A-Za-z0-9._~-]+(?=\/|$)/gi, '');
 }
 
 function retryDelay(value: string | null) {
@@ -202,15 +225,19 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     for (const host of hosts) {
       const params = new URLSearchParams({ method: 'get', host, scheme: selection ? 'http' : 'https',
         path: target.pathname.slice(path.length - 1) + target.search, vpn_timestamp: String(Date.now()) });
+      const before = session.jar.getCookieStringSync(target.href);
       const cookies = await request(session, `${VPN}/wengine-vpn/cookie?${params}`, { headers: { Referer: target.origin + target.pathname } });
       if (cookies.status !== 200 || cookies.body.length > 8192) continue;
       let merged = false;
       for (const pair of text(cookies).split(/[;\n]/).map(value => value.trim())) {
-        if (!/^[\w.%-]+=[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$/.test(pair)
-          || /^(?:domain|path|expires|max-age|secure|httponly|samesite|partitioned)=/i.test(pair)) continue;
+        if (!/^[\w.%-]+=(?:[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*|"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")$/.test(pair)
+          || /^(?:domain|path|expires|max-age|secure|httponly|samesite|partitioned|refresh|heartbeat|wengine_vpn_ticket|show_[^=]+)=/i.test(pair)) continue;
         if (session.jar.setCookieSync(`${pair}; Secure; Path=${path}`, target.href, { ignoreError: true })) merged = true;
       }
-      if (merged) return request(session, input, init);
+      if (merged || before !== session.jar.getCookieStringSync(target.href)) {
+        session.jar.setCookieSync('refresh=0; Secure; Path=/', VPN);
+        return request(session, input, init);
+      }
     }
     return reply;
   }
@@ -222,16 +249,18 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     let reply = await webvpnPage(session, original.href, { ...init, headers });
     for (let n = 0; n < 4 && reply.redirect; n++) {
       const next = new URL(reply.redirect);
-      if (next.origin !== original.origin || next.pathname !== original.pathname
+      if (next.origin !== original.origin || servletPath(next) !== servletPath(original)
         || next.searchParams.getAll('m').length > 1 || next.searchParams.get('m') !== original.searchParams.get('m')) break;
       reply = await webvpnPage(session, next.href, { ...init, headers });
     }
     return reply;
   }
-  async function follow(session: Session, url: string) {
+  async function follow(session: Session, url: string, previous?: string) {
     for (let hops = 0; hops < 12; hops++) {
-      const reply = await webvpnPage(session, url);
+      const referer = previous ? campusURL(previous) : null;
+      const reply = await webvpnPage(session, url, referer ? { headers: { Referer: referer.origin + servletPath(referer) } } : {});
       if (!reply.redirect) return reply;
+      previous = reply.url;
       url = reply.redirect;
     }
     throw new HttpError(502, '校园认证的跳转次数过多。');
@@ -321,17 +350,15 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
   }
   async function confirmSelection(session: Session, base: string, reply: Reply, html: string) {
     const main = await selectionRequest(session, base, SELECTION_SERVICE + '?m=main');
-    if (main.status !== 200) throw new HttpError(401, '选课主页仍要求登录，教务会话未建立。');
-    const home = text(main);
-    if (!selectionHome(home)) {
-      throw new HttpError(401, '选课主页仍要求登录，教务会话未建立。');
-    }
-    const semester = selectionSemester(`${main.url}\n${home}\n${reply.url}\n${html}`);
-    if (semester) {
-      const courses = await selectionRequest(session, base, SELECTION_SERVICE + '?m=xkqkSearch&p_xnxq=' + semester);
-      if (courses.status !== 200 || !courses.body.length || selectionAuthPage(text(courses))) {
-        throw new HttpError(401, '已选课程接口仍要求登录，教务会话未建立。');
-      }
+    const home = main.status === 200 ? text(main) : '';
+    const semester = selectionSemester(`${main.url}\n${home}\n${reply.url}\n${html}`) || currentSemester();
+    const courses = await selectionRequest(session, base, SELECTION_SERVICE + '?m=xkqkSearch&p_xnxq=' + semester);
+    if (courses.status !== 200 || !isSelectedCourses(text(courses))) {
+      const next = courses.redirect ? campusURL(courses.redirect) : null;
+      const reason = next?.origin === VPN && next.pathname === '/login' ? 'WebVPN 将请求送回了登录页'
+        : next ? '教务将已选课程请求重定向了' : courses.status !== 200 ? `已选课程接口返回 HTTP ${courses.status}`
+          : selectionAuthPage(text(courses)) ? '已选课程接口返回了身份验证页' : '已选课程接口未返回课程数据';
+      throw new HttpError(401, `${reason}，暂时无法建立教务会话。`);
     }
     session.base = base;
     session.semester = semester;
@@ -339,6 +366,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     session.expires = Date.now() + SESSION_WINDOW;
     session.methods = [];
     session.otpReferer = '';
+    session.selectionRecovery = false;
   }
   async function acceptSelection(session: Session, reply: Reply, html: string) {
     const base = selectionBase(campusURL(reply.url));
@@ -361,9 +389,10 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
         if (successPage || url.searchParams.has('ticket') || selectionCallbackBase(url)) callbacks.push(url);
       } catch { /* Skip unrelated links on identity pages. */ }
     }
-    const selectionTargets = callbacks.filter(url => selectionCallbackBase(url)
-      && (!url.pathname.endsWith('/xklogin.do') || url.searchParams.has('ticket')));
-    const selection = selectionTargets.find(url => url.searchParams.has('ticket')) ?? selectionTargets[0];
+    const selectionTargets = callbacks.filter(url => selectionCallbackBase(url));
+    const selection = selectionTargets.find(url => url.searchParams.has('ticket'))
+      ?? selectionTargets.find(url => !url.pathname.endsWith('/xklogin.do'))
+      ?? (successPage ? selectionTargets[0] : undefined);
     if (session.stage === 'selection') return selection;
     const gateway = callbacks.filter(url => (url.origin === VPN || url.origin === OAUTH) && !selectionCallbackBase(url));
     return gateway.find(url => /ticket|callback/i.test(url.href)) ?? gateway[0];
@@ -376,6 +405,34 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     if (await acceptSelection(session, reply, html)) return;
     if (keyNode(html)) { challenge(session, reply, html); return; }
     throw new HttpError(502, '教务未返回可用的登录页面。');
+  }
+  async function completeSelection(session: Session, reply: Reply, html: string, target?: URL) {
+    let landing = reply;
+    let page = html;
+    let base = selectionBase(campusURL(reply.url)) ?? session.base;
+    const visited = new Set([reply.url]);
+    for (let n = 0; n < 3 && target && !visited.has(target.href); n++) {
+      visited.add(target.href);
+      landing = await follow(session, target.href, landing.url);
+      page = text(landing);
+      base = selectionBase(campusURL(landing.url)) ?? base;
+      if (selectionHome(page)) break;
+      target = callbackTarget(session, landing, page, /登录成功|正在重定向|login (?:was )?successful/i.test(page));
+    }
+    await confirmSelection(session, base, landing, page);
+  }
+  async function reconnectSelection(session: Session) {
+    if (!canReconnectSelection(session)) throw new HttpError(409, '没有可重连的教务会话，请重新登录。');
+    session.selectionRecovery = false;
+    try {
+      const landing = await follow(session, session.base + '/xklogin.do');
+      const html = text(landing);
+      const callback = callbackTarget(session, landing, html, /登录成功|正在重定向|login (?:was )?successful/i.test(html));
+      await completeSelection(session, landing, html, callback);
+    } catch (error) {
+      if (error instanceof HttpError && error.retryAfter) session.selectionRecovery = true;
+      throw error;
+    }
   }
   async function finishLogin(session: Session, reply: Reply, verified = false) {
     const html = text(reply);
@@ -409,26 +466,11 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       throw new HttpError(401, '统一身份认证未通过，请核对账号、密码或官方提示。');
     }
     if (session.stage === 'selection') {
-      let landing = reply;
-      let page = html;
-      let target = callback;
-      let base = selectionBase(finalUrl) ?? session.base;
-      const visited = new Set([reply.url]);
-      for (let n = 0; n < 3 && target && !visited.has(target.href); n++) {
-        visited.add(target.href);
-        landing = await follow(session, target.href);
-        page = text(landing);
-        base = selectionBase(campusURL(landing.url)) ?? base;
-        if (selectionHome(page)) break;
-        target = callbackTarget(session, landing, page, /登录成功|正在重定向|login (?:was )?successful/i.test(page));
-      }
-      // Callback pages may be a blank shell even after the ticket is consumed.
-      // Check protected data without reopening xklogin and replacing the new session.
-      await confirmSelection(session, base, landing, page);
+      await completeSelection(session, reply, html, callback);
       return;
     }
     if (callback) {
-      const landing = await follow(session, callback.href);
+      const landing = await follow(session, callback.href, reply.url);
       if (await acceptSelection(session, landing, text(landing))) return;
     } else if (!atVpnPortal) throw new HttpError(502, '身份认证未返回可用的 WebVPN 回跳地址。');
     await enterSelection(session, vpnSelection);
@@ -467,6 +509,8 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     const result = await doubleAuth(session, { action: chosen === 'totp' ? 'VERITY_TOTP_CODE' : 'VERITY_CODE', vericode: code });
     if (result?.result !== 'success') throw new HttpError(401, '验证码未通过，请核对后再试。');
     session.step = 'locked';
+    session.expires = Date.now() + LOGIN_WINDOW;
+    session.selectionRecovery = session.stage === 'selection';
     try {
       const redirectUrl = (result.object as { redirectUrl?: unknown } | null)?.redirectUrl;
       if (typeof redirectUrl !== 'string' || !redirectUrl.trim()) {
@@ -474,7 +518,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       }
       const referer = session.otpReferer || ID;
       const base = identityBase(new URL(referer)) || ID;
-      await finishLogin(session, await follow(session, identityURL(redirectUrl, base, referer).href), true);
+      await finishLogin(session, await follow(session, identityURL(redirectUrl, base, referer).href, referer), true);
     } catch (error) {
       if (error instanceof HttpError && error.retryAfter) {
         throw new HttpError(error.status, `验证码已通过。下一步：${error.message}`, error.retryAfter);
@@ -482,5 +526,5 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       throw new HttpError(502, `验证码已通过。${error instanceof HttpError ? error.message : '连接选课系统时断开，请重试。'}`);
     }
   }
-  return { start, submitPassword, sendCode, verifyCode, request, selectionRequest };
+  return { start, submitPassword, sendCode, verifyCode, reconnectSelection, request, selectionRequest };
 }

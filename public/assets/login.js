@@ -10,6 +10,7 @@
   const sendCode = byId('send-code');
   const backMethods = byId('back-methods');
   const restartButton = byId('restart');
+  const reconnectButton = byId('reconnect');
   const names = { wechat: '微信验证码', mobile: '手机验证码', totp: '动态口令' };
   const sent = new Set();
   let password = '';
@@ -30,6 +31,7 @@
     form.hidden = page !== form;
     picker.hidden = page !== picker;
     verification.hidden = page !== verification;
+    reconnectButton.hidden = true;
     byId('verify-links').hidden = page === form;
     backMethods.hidden = page !== verification || available.length < 2;
     byId('title').textContent = title;
@@ -50,6 +52,15 @@
     (byId('account').value ? passwordInput : byId('account')).focus();
   }
 
+  function showReconnect(error = '') {
+    password = '';
+    codeInput.value = '';
+    show(null, '重连教务选课', '校园验证码校验完成，可以用当前会话再连接一次教务。');
+    reconnectButton.hidden = false;
+    message('error', error);
+    reconnectButton.focus();
+  }
+
   async function post(path, data) {
     let response;
     try {
@@ -63,6 +74,7 @@
     if (response.ok) return result;
     const error = new Error(result.error || '请求失败，请稍后再试。');
     error.restart = result.restart;
+    error.reconnect = result.reconnect;
     throw error;
   }
 
@@ -202,7 +214,8 @@
       try { await advance(state, true); }
       catch (error) { restart(`${submittedService}验证码已通过。${error.message}`); }
     }, error => {
-      if (error.restart) restart(error.message.replace(/^验证码已通过/, `${submittedService}验证码已通过`));
+      if (error.reconnect) showReconnect(error.message.replace(/^验证码已通过。/, ''));
+      else if (error.restart) restart(error.message.replace(/^验证码已通过/, `${submittedService}验证码已通过`));
       else {
         message('error', error.message);
         codeInput.select();
@@ -217,10 +230,21 @@
     }, () => {});
   };
 
+  reconnectButton.onclick = () => {
+    void run(reconnectButton, '正在重连…', '正在重新连接教务并检查已选课程…', async () => {
+      await advance(await post('/api/selection/reconnect', {}));
+    }, error => {
+      if (error.reconnect) showReconnect(error.message);
+      else restart(error.message);
+    });
+  };
+
   // Selection verification can finish without the password kept in this page.
   // Resume it after a reload if the server still holds the pending challenge.
   void fetch('/api/status').then(reply => reply.ok ? reply.json() : null).then(state => {
-    if (loginStarted || state?.service !== 'selection' || state?.step !== 'verify') return;
+    if (loginStarted || !state) return;
+    if (state.reconnect) { showReconnect(); return; }
+    if (state.service !== 'selection' || state.step !== 'verify') return;
     if (state.webvpnVerified) verifiedService = 'vpn';
     return advance(state);
   }).catch(() => {});

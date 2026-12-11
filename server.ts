@@ -3,7 +3,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createCampus, HttpError, newSession, SELECTION, SESSION_WINDOW, type Session } from './campus.ts';
+import { canReconnectSelection, createCampus, HttpError, newSession, SELECTION, SESSION_WINDOW, type Session } from './campus.ts';
 
 // This value only selects a browser storage namespace. The session cookie authorizes HTTP requests.
 function storageScope(userId: string, secret?: string) {
@@ -16,7 +16,7 @@ const MIME: Record<string, string> = {
 };
 const COOKIE = 'nx_session';
 const DEPLOYED_ORIGIN = process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL;
-const AUTH_ROUTES = new Set(['/api/login/start', '/api/login', '/api/2fa/send', '/api/2fa', '/api/logout']);
+const AUTH_ROUTES = new Set(['/api/login/start', '/api/login', '/api/2fa/send', '/api/2fa', '/api/selection/reconnect', '/api/logout']);
 const ENTRIES = new Map<string, { get: string[]; post?: string[] }>([
   ['/xklogin.do', { get: ['', '1'] }],
   ['/', { get: [''] }],
@@ -159,6 +159,7 @@ export function createServer({
         json(res, 200, {
           ...authState(session),
           ...(awaitingSelectionCode ? { webvpnVerified: session.base !== SELECTION } : {}),
+          ...(canReconnectSelection(session) ? { reconnect: true } : {}),
         });
         return;
       }
@@ -198,6 +199,9 @@ export function createServer({
             await campus.submitPassword(session, body.challengeId, body.ciphertext);
           } else if (pathname === '/api/2fa/send') {
             await campus.sendCode(session, body.method);
+          } else if (pathname === '/api/selection/reconnect') {
+            if (Object.keys(body).length) throw new HttpError(400, '重连无需提交账号或验证码。');
+            await campus.reconnectSelection(session);
           } else {
             if (typeof body.code !== 'string' || !/^\d{4,12}$/.test(body.code)) throw new HttpError(400, '验证码格式不正确。');
             await campus.verifyCode(session, body.method, body.code);
@@ -246,12 +250,13 @@ export function createServer({
       throw new HttpError(404, '页面不存在。');
     } catch (err: unknown) {
       if (res.headersSent) { res.end(); return; }
-      const restart = AUTH_ROUTES.has(pathname) && current(req)?.step === 'locked';
+      const session = AUTH_ROUTES.has(pathname) ? current(req) : undefined;
+      const recovery = canReconnectSelection(session) ? { reconnect: true } : session?.step === 'locked' ? { restart: true } : {};
       if (err instanceof HttpError) {
         if (err.retryAfter) res.setHeader('Retry-After', err.retryAfter);
-        json(res, err.status, { error: err.message, ...(restart ? { restart: true } : {}) }); return;
+        json(res, err.status, { error: err.message, ...recovery }); return;
       }
-      json(res, 502, { error: '暂时无法连接校园服务，请稍后再试。', ...(restart ? { restart: true } : {}) });
+      json(res, 502, { error: '暂时无法连接校园服务，请稍后再试。', ...recovery });
     }
   });
   return server;

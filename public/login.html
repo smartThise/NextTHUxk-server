@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/assets/login.css">
   <script defer src="/assets/site-notice.js"></script>
   <script defer src="/assets/sm2.js"></script>
-  <script defer src="/assets/login.js?v=2fa-stages"></script>
+  <script defer src="/assets/login.js?v=selection-reconnect"></script>
 </head>
 <body>
   <main class="login" aria-labelledby="title">
@@ -68,6 +68,7 @@
     </form>
 
     <p class="status" id="status" role="status" hidden></p>
+    <button class="primary" id="reconnect" type="button" hidden>重连教务</button>
     <div class="verify-links" id="verify-links" hidden>
       <button class="ghost" id="back-methods" type="button">更换验证方式</button>
       <button class="ghost" id="restart" type="button">返回登录</button>

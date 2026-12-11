@@ -22,6 +22,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
   let stage = 0;
   let verified = false;
   let pause = false;
+  let selectionOpened = 0;
   const fetchUpstream: typeof fetch = async (input, init) => {
     const wire = new URL(String(input));
     requests.push(wire);
@@ -81,7 +82,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
         : Response.json({ result: 'failure' });
     }
     if (url.origin === ID && url.pathname === '/after-otp') {
-      if (handoff === 'selection' || handoff === 'expired') return Response.redirect(XK + '/welcome');
+      if (['selection', 'expired', 'homepage-redirect', 'recoverable'].includes(handoff)) return Response.redirect(XK + '/welcome');
       if (handoff === 'blank-landing') return Response.redirect(XK + '/welcome?ticket=fixture');
       if (handoff === 'indirect-ticket') {
         const service = encodeURIComponent(XK + '/welcome');
@@ -108,6 +109,8 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       return new Response('app_init=mock');
     }
     if (url.origin === XK && url.pathname === '/xklogin.do') {
+      selectionOpened++;
+      if (handoff === 'recoverable' && selectionOpened > 1) return Response.redirect(XK + '/welcome');
       if (handoff !== 'anchor') return Response.redirect(ID + '/selection-form');
       assert.ok(wrappedXk);
       if (!headers.get('cookie')?.includes('app_init=mock')) {
@@ -125,10 +128,13 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       assert.doesNotMatch(headers.get('cookie') || '', /(?:direct|wrapped)_id_only=|nx_session=/);
       if (!wrappedXk) assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       assert.equal(headers.get('referer'), wire.origin + wire.pathname);
+      const needsRecovery = handoff === 'recoverable' && selectionOpened === 1;
       if (url.searchParams.get('m') === 'main') {
-        return handoff === 'expired' ? Response.redirect(XK + '/') : response(landing);
+        return needsRecovery || ['expired', 'homepage-redirect'].includes(handoff) ? Response.redirect(XK + '/') : response(landing);
       }
-      if (url.searchParams.get('m') === 'xkqkSearch') return response('<table><tr><td>已选课程</td></tr></table>');
+      if (url.searchParams.get('m') === 'xkqkSearch') {
+        return needsRecovery || handoff === 'expired' ? Response.redirect(XK + '/') : response('<table><tr><td>已选课程</td></tr></table>');
+      }
       assert.equal(fields.get('m'), 'changeZY');
       return response('<script>showMsg("该修改志愿成功")</script><p>学分上限</p>');
     }
@@ -255,7 +261,7 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
   });
 });
 
-for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
+for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect', 'recoverable', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
   test(`handles the ${handoff} authentication response`, async () => {
     await fixture(async (origin, requests) => {
       let cookie = '';
@@ -292,7 +298,7 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'incompl
       assert.deepEqual(resumed, { ...verify, webvpnVerified: false });
       const response = await post('/api/2fa', { method: 'totp', code: '123456' });
       const result = await response.json();
-      if (['selection', 'blank-landing', 'indirect-ticket'].includes(handoff)) {
+      if (['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect'].includes(handoff)) {
         assert.equal(response.status, 200);
         assert.equal(result.step, 'ready');
         assert.equal(result.semester, '2099-2100-1');
@@ -302,11 +308,21 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'incompl
         assert.equal(requests.filter(url => url.origin === OAUTH).length, handoff === 'indirect-ticket' ? 1 : 0);
       } else {
         assert.equal(response.status, 502);
-        assert.equal(result.restart, true);
+        assert.equal(result.reconnect, true);
         assert.match(result.error, /^验证码已通过/);
-        if (handoff === 'expired') assert.match(result.error, /选课主页仍要求登录/);
+        if (handoff === 'expired' || handoff === 'recoverable') assert.match(result.error, /教务将已选课程请求重定向了/);
         const app = await fetch(origin + '/app', { headers: { Cookie: cookie }, redirect: 'manual' });
         assert.equal(app.status, 303);
+        if (handoff === 'recoverable') {
+          const status = await fetch(origin + '/api/status', { headers: { Cookie: cookie } }).then(r => r.json());
+          assert.equal(status.reconnect, true);
+          const otpRequests = requests.filter(url => url.pathname === '/b/doubleAuth/login').length;
+          const recovery = await post('/api/selection/reconnect', {});
+          assert.equal(recovery.status, 200);
+          assert.equal((await recovery.json()).step, 'ready');
+          assert.equal(requests.filter(url => url.pathname === '/b/doubleAuth/login').length, otpRequests);
+          assert.equal((await post('/api/selection/reconnect', {})).status, 409);
+        }
       }
     }, handoff);
   });
