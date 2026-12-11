@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NextTHUxk · 版本和源码</title>
+  <link rel="stylesheet" href="/assets/site.css">
+  <script defer src="/assets/source.js"></script>
+</head>
+<body>
+  <main class="panel source-panel">
+    <h1>版本和源码</h1>
+    <p><a href="/source/nextthuxk-source.tgz" download>下载当前版本源码</a> · <a href="/source/manifest.json">查看校验清单</a> · <a href="/">进入工作台</a></p>
+    <dl class="source-grid" id="source-details"></dl>
+    <p class="subtle" id="source-status" role="status"></p>
+    <h2>程序如何处理登录</h2>
+    <p>浏览器使用校园认证公钥加密密码。服务器临时持有认证会话和二次认证所需的信息，登录后的浏览器 Cookie 只有本站会话标识。注销或会话过期后，服务器丢弃对应会话。</p>
+    <h2>如何核对</h2>
+    <p>用清单校验下载包的 SHA-256，再在自己的环境中从源码和锁文件构建。网页可下载源码供审计。独立验证线上部署还需构建记录与部署方的可信证明。</p>
+  </main>
+</body>
+</html>

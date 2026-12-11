@@ -1,0 +1,1 @@
+NX.checkUpdate = async function () {};

@@ -1,51 +1,32 @@
 # NextTHUxk Server
 
-每个人的下一代选课 · 本地/云一键部署，不需要浏览器扩展。
+NextTHUxk 的独立选课工作台。前端同步浏览器扩展 2.4.0 和 PR #55 的志愿修复，包含在线搜索、课余量、已选与候补、暂存草稿、差量提交和 AI 排课。浏览器扩展的更新入口替换为 Server 的版本与源码页。
 
-基于 [NextTHUxk](https://github.com/smartThise/NextTHUxk) 扩展版全量迁移到独立服务器，通过 WebVPN 代理 zhjwxk 选课系统，提供课程搜索、志愿概率计算、课余量/排队信息、AI 智能排课等功能。
+Server 模式由运行 Node 的机器访问校园服务。希望教务流量从自己设备发出时，可以在本机运行 Server。部署到 PaaS 后，校园流量走 PaaS 出口。
 
-## 快速开始
+## 本地启动
 
-```bash
-git clone https://github.com/smartThise/NextTHUxk-server.git
-cd NextTHUxk-server
-npm install
+```sh
+npm ci --ignore-scripts
 npm start
 ```
 
-浏览器打开 `http://localhost:3456`，输入学号密码登录即可使用。
+使用 Node.js 22.18 或更高版本。浏览器访问 `http://127.0.0.1:3456`。`/health` 检查程序存活，`/source` 显示前后端源码下载地址、提交号和 SHA-256。`npm test` 使用匿名模拟校园响应验证登录、二次认证、请求边界、选课请求及源码一致性。
 
-## 部署到 Render.com
+## 版本与审计
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy)
+`public/workbench/origin.json` 记录同步的插件提交。更新时在本机运行 `npm run sync:plugin -- /path/to/NextTHUxk <commit>`。同步脚本复用插件的业务脚本和样式，只替换宿主、存储、课程请求入口和更新入口。
 
-或手动配置：
+每次启动生成可下载的源码包和逐文件校验清单。归档只包含构建需要的代码、静态资源、测试与依赖锁文件。对部署方的额外信任可以通过对照公开提交、自行构建和核验部署记录来降低。
 
-1. [Render Dashboard](https://dashboard.render.com) → New Web Service
-2. 连接 GitHub 仓库 `smartThise/NextTHUxk-server`
-3. Runtime: Node, Build: `npm install`, Start: `npm start`
-4. Free Instance 即可
+浏览器用校园认证返回的公钥加密密码，Server 接收密文并在内存中维护分离的校园会话。浏览器的 Cookie 保存随机会话标识。登录中的会话最多保留 10 分钟，已完成的会话最多保留 8 小时。进程重启后需要重新登录。认证与教务的请求目标受固定白名单限制，验证码由用户主动提交。
 
-## 功能
+## 托管
 
-- **全功能代理** — 登录、选课、退选、排队、志愿调整，全部可用
-- **课程筛选** — 18 项课程特色筛选 + 年级 + 时间 + 冲突 + 通识课组
-- **概率计算** — 实时中签概率、竞争度、志愿级联分析
-- **课表预览** — 可视化课表，冲突检测，概率标签
-- **暂存草稿** — 多方案保存、导入导出、一键提交
-- **培养方案** — 方案覆盖追踪、英语/体育替代检测
-- **AI 排课** — 基于偏好 + 年级自动推荐课表方案
-- **零 Cookie 存储** — Cookie 加密存在浏览器，服务器不持久化任何敏感数据
+使用支持常驻 Node 的 PaaS，配置单实例、运行命令 `npm start` 和存活检查 `/health`。生产部署设置 `PUBLIC_ORIGIN` 为实际访问的 HTTPS 网址，平台提供 `PORT`。可设置高熵 `STORAGE_SCOPE_KEY`，为同一部署的浏览器存储命名空间增加独立密钥。配置后应保持该值稳定以继续读取现有暂存和草稿。密钥通过平台环境变量注入。若构建环境没有 `.git`，可用 `SOURCE_REVISION` 标记部署的 Git 提交。Dockerfile 可用于支持容器的平台。
 
-## 与扩展版的区别
-
-| | NextTHUxk (扩展) | NextTHUxk Server |
-|---|---|---|
-| 安装 | Chrome/Edge 扩展商店 | `npm install && npm start` |
-| 运行位置 | 浏览器内 | 本地或云服务器 |
-| Cookie | 浏览器原生 | 加密存浏览器 Cookie |
-| 适用场景 | 个人日常使用 | 个人使用 / 云端 Demo |
+Railway Hobby 可关闭 Serverless 并选择新加坡。DigitalOcean App Platform 可用小规格常驻服务。Fly.io 可以保留一台常驻实例。正式使用前应分别测量用户到站点、托管平台到 WebVPN 和教务入口的连通性。Portal、用户身份和选课操作只在用户自己的账号及正式选课流程允许时执行。
 
 ## License
 
-MIT
+MIT。浏览器加密组件的许可证随源码包一起提供。

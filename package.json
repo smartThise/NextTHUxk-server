@@ -1,20 +1,24 @@
 {
   "name": "nextthuxk-server",
-  "version": "1.0.0",
+  "version": "2.4.0",
   "description": "NextTHUxk Server — 每个人的下一代选课。本地/云一键部署，不需要浏览器扩展。",
   "private": true,
   "scripts": {
-    "start": "OPENSSL_CONF=./openssl.cnf npx tsx server.ts",
-    "render": "npx tsx server-render.ts"
+    "start": "node server.ts",
+    "build": "node scripts/build-source.mjs",
+    "prestart": "npm run build",
+    "pretest": "npm run build",
+    "test": "node --test test/*.test.ts",
+    "sync:plugin": "node scripts/sync-plugin.mjs"
   },
   "dependencies": {
-    "cheerio": "^1.0.0",
-    "cross-fetch": "^4.0.0",
-    "iconv-lite": "^0.6.3",
-    "sm-crypto": "^0.3.13",
-    "tsx": "^4.7.0"
+    "htmlparser2": "12.0.0",
+    "sm-crypto": "0.5.9",
+    "tar": "8.1.7",
+    "tough-cookie": "6.1.0"
   },
   "engines": {
-    "node": ">=18"
-  }
+    "node": ">=22.18"
+  },
+  "type": "module"
 }

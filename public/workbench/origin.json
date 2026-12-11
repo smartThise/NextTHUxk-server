@@ -1,0 +1,19 @@
+{
+  "version": "2.4.0",
+  "revision": "f51265196df6befdf65c5920e70fbbe811b5daf7",
+  "upstream": "https://github.com/smartThise/NextTHUxk",
+  "assets": [
+    "src/config.js",
+    "src/gbk.js",
+    "src/data.js",
+    "src/probability.js",
+    "src/reviews.js",
+    "src/state.js",
+    "src/render.js",
+    "src/ai.js",
+    "src/update.js",
+    "content.js",
+    "content.css",
+    "icons/48.png"
+  ]
+}

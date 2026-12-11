@@ -1,0 +1,2102 @@
+// ═══════════════════════════════════════════════════════════════
+// NextTHUxk — Render: 所有渲染函数 + 筛选逻辑
+// ═══════════════════════════════════════════════════════════════
+var NX = NX || {};
+
+// ─── 课表预览时间轴常量（OneTHU Courses.tsx 同款，xk-1.5.1）────────
+// 大节→钟点映射（清华第1-14节标准时段）；预览轴 08:00-21:45，0.72px/分钟。
+const PV_BEGIN = ['', '08:00', '08:50', '09:50', '10:40', '11:30', '13:30', '14:20', '15:20', '16:10', '17:05', '17:55', '19:20', '20:10', '21:00'];
+const PV_END = ['', '08:45', '09:35', '10:35', '11:25', '12:15', '14:15', '15:05', '16:05', '16:55', '17:50', '18:40', '20:05', '20:55', '21:45'];
+NX.pvToMin = hm => { const p = String(hm).split(':'); return Number(p[0]) * 60 + Number(p[1] || 0); };
+NX.SLOT_RANGE = [
+  [NX.pvToMin(PV_BEGIN[1]), NX.pvToMin(PV_END[2])],
+  [NX.pvToMin(PV_BEGIN[3]), NX.pvToMin(PV_END[5])],
+  [NX.pvToMin(PV_BEGIN[6]), NX.pvToMin(PV_END[7])],
+  [NX.pvToMin(PV_BEGIN[8]), NX.pvToMin(PV_END[9])],
+  [NX.pvToMin(PV_BEGIN[10]), NX.pvToMin(PV_END[11])],
+  [NX.pvToMin(PV_BEGIN[12]), NX.pvToMin(PV_END[14])],
+];
+NX.PV_PX_PER_MIN = 0.72;
+NX.PV_AXIS_BEGIN = 8 * 60;
+NX.PV_AXIS_END = NX.pvToMin(PV_END[14]);
+/** 课块配色（无概率色时按课名稳定取色，同 OneTHU 正式课表） */
+const PV_PALETTE = ['#5a6ee6', '#2f7df2', '#178f75', '#d46c42', '#9e50c4', '#2486c2', '#b38012', '#399659', '#c44b79', '#6c56de'];
+NX.pvColorOf = function (name) {
+  let h = 0;
+  const s = String(name || '');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return PV_PALETTE[h % PV_PALETTE.length] || '#6d7ff0';
+};
+
+// ─── THUbook 评分徽章（有数据才出现；按分数段分色便于扫读）──
+// ≥4.5 神课绿 · 4.0~4.4 优质靛蓝 · 3.0~3.9 一般琥珀 · <3.0 避课红
+NX.tbBadgeHtml = function (c) {
+  const e = c._tbRef;
+  if (!e || !e.count || !e.avg) return '';
+  const a = Number(e.avg) || 0;
+  const lv = a >= 4.5 ? 'lv-hi' : a >= 4 ? 'lv-good' : a >= 3 ? 'lv-mid' : 'lv-bad';
+  return '<button type="button" class="nx-tb-badge ' + lv + '" data-code="' + NX.esc(c.code) + '" data-seq="' + NX.esc(c.seq || '0') + '" title="THU选课社区评分 · 点击查看全部点评">★' + a.toFixed(1) + '<i>' + e.count + '评</i></button>';
+};
+
+// 【特性冻结 2026-09-10】官方教评（#31）暂停：xgpg 端点对登录会话全 500（无登录态 curl 正常）。
+// // ─── 官方教评徽章（#31：教务 xgpg 学生评教，1-7 分制；教师匹配择优）───
+// // ≥6 绿 · 5~5.9 琥珀 · <5 红；title 带完整分布摘要
+// NX.xkBadgeHtml = function (c) {
+//   const m = NX.ratingOf(c.code, c.teacher);
+//   if (!m || !m.total) return '';
+//   const a = m.average;
+//   const lv = a >= 6 ? 'lv-hi' : a >= 5 ? 'lv-mid' : 'lv-bad';
+//   const dist = m.distribution.map((v, i) => (i + 1) + '分:' + v).join(' ');
+//   const title = NX.esc('官方教评 · ' + m.teacher + '：均分 ' + a.toFixed(2) + ' / 7 · ' + m.total + ' 人评分 · 高分率 ' + (m.highRatio * 100).toFixed(0) + '%\n' + dist);
+//   return '<button type="button" class="nx-tb-badge ' + lv + ' nx-jp-badge" data-code="' + NX.esc(c.code) + '" data-seq="' + NX.esc(c.seq || '0') + '" title="' + title + '">教' + a.toFixed(1) + '<i>' + m.total + '评</i></button>';
+// };
+
+// // ─── Course Card Rendering ────────────────────────────────────
+// 渐进渲染：只渲染视口内+预载距离的卡片（原实现一次 innerHTML 全量 6000+ 卡，
+// 数十万 DOM 节点 + 每按钮闭包，是内存占用巨大/卡顿的主因）
+NX.RENDER_CHUNK = 80;
+
+NX.courseCardHtml = function (c, ctx) {
+  const { esc, state, volColor, fmtVol, baseFlag, allowedFlags, currentProbMeta, fullProbGrid, typeCodeToFlag, findPreviewConflicts } = NX;
+  const { queueDataMap, isQueuePhase } = state;
+  const stageSet = ctx.stageSet;
+  const qKey = c.code + '_' + NX.normSeq(c.seq);
+  let qd = queueDataMap[qKey];
+  if (!qd && isQueuePhase && c.capacity > 0 && c.remaining !== undefined) {
+    qd = { qRemaining: c.remaining, qCapacity: c.capacity, qQueue: 0 };
+  }
+  const cand = ctx.candMap.get(qKey);
+  const _org = NX.originOf(c.code);
+  const defFlag = baseFlag(c);
+  const occ = NX.occupancyOf(c);
+  const volApplied = occ.applied;
+  const volCap = occ.cap;
+  const vc = volColor(c);
+
+  // ① 顶栏右侧：余量/容量胶囊 + 状态胶囊（OneTHU PickCard 同款）
+  const capShown = isQueuePhase && qd ? qd.qCapacity : (c.capacity || volCap || 0);
+  const remShown = isQueuePhase && qd ? qd.qRemaining : c.remaining;
+  let remPillHtml = '';
+  if (capShown > 0 && remShown !== undefined && remShown !== null && remShown !== '') {
+    const remTone = isQueuePhase && qd
+      ? (qd.qRemaining > 0 ? 'nx-tag-ok' : qd.qQueue > 0 ? 'nx-tag-opt' : 'nx-tag-no')
+      : (vc.level === 'hard' ? 'nx-tag-no' : vc.level === 'medium' ? 'nx-tag-opt' : vc.level === 'easy' ? 'nx-tag-ok' : 'nx-tag-muted');
+    remPillHtml = '<span class="nx-tag ' + remTone + '">余 ' + esc(String(remShown)) + '/' + esc(String(capShown)) + '</span>';
+  }
+  const statusPillHtml = c.selected
+    ? '<span class="nx-tag nx-tag-sel">已选' + (c.zy ? '·' + c.zy + '志愿' : '') + '</span>'
+    : (c.isCandidate || cand)
+      ? '<span class="nx-tag nx-tag-opt">' + (cand && cand.myPos ? '排队第' + cand.myPos : '候选中') + '</span>'
+      : c.available
+        ? '<span class="nx-tag nx-tag-ok">可选</span>'
+        : '<span class="nx-tag nx-tag-no">已满</span>';
+
+  // ② 核心事实行（教师 → 时间胶囊 → 院系 → 属性 → 课程特色）
+  const factParts = [];
+  if (c.teacher) factParts.push('<span class="nx-fact-teacher">' + esc(c.teacher) + '</span>');
+  if (c.time) factParts.push('<span class="nx-fact-time">' + esc(c.time) + '</span>');
+  if (c.department) factParts.push('<span class="nx-fact-dept">' + esc(c.department) + '</span>');
+  if (c.attr === '必修') factParts.push('<span class="nx-tag nx-tag-req">必修</span>');
+  else if (c.attr === '限选') factParts.push('<span class="nx-tag nx-tag-ele">限选</span>');
+  else if (c.attr === '任选') factParts.push('<span class="nx-tag nx-tag-opt">任选</span>');
+  const feat = (c.courseFeature || '').replace(/[;；,，]/g, ' ').trim();
+  if (feat) factParts.push('<span class="nx-tag nx-tag-feat">' + esc(feat) + '</span>');
+
+  // 冲突警示带
+  const pConflicts = findPreviewConflicts(c);
+  const conflictHtml = pConflicts.length
+    ? '<div class="nx-conflict-strip">冲突：' + pConflicts.slice(0, 3).map(cf => '<span class="nx-conflict-chip">' + esc(cf.day + cf.slot + ' ' + cf.name) + '</span>').join('') + '</div>'
+    : '';
+
+  // ③ 中部右栏：精炼容量条 + 志愿摘要 + 整齐 3×3 概率矩阵
+  const volParts = [];
+  const isTy = c.attr === '体育' || c.department?.includes('体育') || c.name?.includes('体育') || c.typeLabel === '体育';
+  if (isTy && c.volSports && c.volSports !== '0,0,0') {
+    const s = fmtVol(c.volSports); if (s) volParts.push('体 ' + s);
+  } else {
+    if (c.volRequired && c.volRequired !== '0,0,0') { const s = fmtVol(c.volRequired); if (s) volParts.push('必 ' + s); }
+    if (c.volElective && c.volElective !== '0,0,0') { const s = fmtVol(c.volElective); if (s) volParts.push('限 ' + s); }
+    if (c.volOptional && c.volOptional !== '0,0,0') { const s = fmtVol(c.volOptional); if (s) volParts.push('任 ' + s); }
+  }
+  const volHtml = volParts.length ? '<div class="nx-vol-line">' + volParts.join(' · ') + '</div>' : '';
+
+  let statsHtml = '';
+  if (isQueuePhase && (qd || cand)) {
+    if (qd && qd.qCapacity > 0) {
+      const used = Math.max(0, qd.qCapacity - qd.qRemaining);
+      const pct = Math.min(100, Math.round((used / qd.qCapacity) * 100));
+      const barColor = qd.qRemaining > 0 ? 'var(--nx-green)' : qd.qQueue > 0 ? 'var(--nx-amber)' : 'var(--nx-red)';
+      statsHtml += '<div class="nx-occ-row"><div class="nx-occ-track"><div class="nx-occ-fill" style="width:' + pct + '%;background:' + barColor + '"></div></div>' +
+        '<span class="nx-occ-txt" style="color:' + barColor + '">余 ' + qd.qRemaining + '/' + qd.qCapacity + (qd.qQueue > 0 ? ' · 队' + qd.qQueue + '人' : '') + '</span></div>';
+    }
+    if (cand) {
+      statsHtml += '<div class="nx-queue-meta"><span class="nx-tag nx-tag-opt">排队第 ' + cand.myPos + ' / ' + cand.queueTotal + ' 人</span>' +
+        '<span class="nx-vol-line">' + esc(cand.typeLabel || '') + ' · 第' + cand.zy + '志愿</span></div>';
+    } else if (qd) {
+      const hope = qd.qRemaining > 0 ? '排入希望：高' : qd.qQueue > 0 ? '排入希望：低（队 ' + qd.qQueue + ' 人）' : '暂无排队';
+      const hc = qd.qRemaining > 0 ? 'var(--nx-green)' : qd.qQueue > 0 ? 'var(--nx-amber)' : 'var(--nx-faint)';
+      statsHtml += '<div class="nx-vol-line" style="color:' + hc + ';font-weight:600">' + hope + '</div>';
+    }
+  } else {
+    const compLabel = vc.level === 'easy' ? '宽松' : vc.level === 'medium' ? '适中' : vc.level === 'hard' ? '激烈' : '';
+    const occColor = vc.level === 'easy' ? 'var(--nx-green)' : vc.level === 'medium' ? 'var(--nx-amber)' : vc.level === 'hard' ? 'var(--nx-red)' : 'var(--nx-faint)';
+    if (volCap > 0) {
+      statsHtml += '<div class="nx-occ-row"><div class="nx-occ-track"><div class="nx-occ-fill" style="width:' + Math.round(vc.pct) + '%;background:' + occColor + '"></div></div>' +
+        '<span class="nx-occ-txt" style="color:' + occColor + '">' + volApplied + '/' + volCap + (compLabel ? ' · ' + compLabel : '') + '</span></div>';
+    }
+    statsHtml += volHtml + fullProbGrid(c, defFlag);
+  }
+
+  // ③ 中部左栏：简介按钮 + 选课社区评分 + 选课说明
+  const tbHtml = NX.tbBadgeHtml(c);
+  const noteHtml = c.xkTextNote ? '<div class="nx-course-note"><b>说明：</b>' + esc(c.xkTextNote) + '</div>' : '';
+  const detail = [c.capacity ? '容量 ' + c.capacity : '', c.remaining !== undefined ? '余 ' + c.remaining : ''].filter(Boolean).join(' · ');
+
+  const probCssColor = p => p.prob < 0 ? 'var(--nx-faint)' : p.prob >= 0.8 ? 'var(--nx-green)' : p.prob >= 0.5 ? 'var(--nx-amber)' : 'var(--nx-red)';
+  // ④ 底部专用操作栏：左志愿配置 ｜ 右暂存与选退操作
+  const currentFlag = c.selected ? typeCodeToFlag(c.typeCode) : defFlag;
+  const currentZy = c.selected ? (c.zy || 3) : 3;
+  let leftControls = '';
+  let rightControls = '';
+  if (c.selected) {
+    const volLabel = c.zy ? '<span class="nx-vol-info">' + esc(c.typeLabel || NX.flagName(currentFlag)) + ' · ' + c.zy + '志愿</span>' : '';
+    const p = currentProbMeta(c, currentFlag, currentZy);
+    const probInline = isQueuePhase && (qd || cand)
+      ? '<span class="nx-inline-prob" style="color:' + (cand ? 'var(--nx-amber)' : qd.qRemaining > 0 ? 'var(--nx-green)' : 'var(--nx-red)') + '">' + (cand ? '排队第' + cand.myPos : qd.qRemaining > 0 ? '余' + qd.qRemaining : '已满') + '</span>'
+      : '<span class="nx-inline-prob nx-card-inline-prob" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" style="color:' + probCssColor(p) + '">' + (p.percentLabel || p.label) + '</span>';
+    const canUp = c.zy && c.zy > 1 && NX.canAdjustZy(c.code, c.seq || '0', c.zy - 1);
+    const canDown = c.zy && c.zy < 3 && NX.canAdjustZy(c.code, c.seq || '0', c.zy + 1);
+    const upBtn = canUp ? '<button class="nx-vol-btn" data-dir="up" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-zy="' + c.zy + '">▲</button>' : (c.zy > 1 ? '<button class="nx-vol-btn" disabled title="该志愿名额已满">▲</button>' : '');
+    const downBtn = canDown ? '<button class="nx-vol-btn" data-dir="down" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-zy="' + c.zy + '">▼</button>' : (c.zy < 3 ? '<button class="nx-vol-btn" disabled title="该志愿名额已满">▼</button>' : '');
+    const sFlag = typeCodeToFlag(c.typeCode);
+    const inStage = stageSet.has(c.code + '_' + String(c.seq || '0'));
+    leftControls = volLabel + upBtn + downBtn + probInline;
+    rightControls = '<button class="nx-stage-btn nx-add-stage-sel" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-flag="' + sFlag + '" data-zy="' + (c.zy || 3) + '"' + (inStage ? ' disabled' : '') + '>' + (inStage ? '已暂存' : '暂存') + '</button>' +
+      '<button class="nx-drop-btn" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '">退选</button>';
+  } else if (c.available) {
+    const inStage = stageSet.has(c.code + '_' + String(c.seq || '0'));
+    const aFlags = allowedFlags(defFlag);
+    const flagOpts = aFlags.map(f => '<option value="' + f + '"' + (defFlag === f ? ' selected' : '') + '>' + (f === 'bx' ? '必修' : f === 'xx' ? '限选' : f === 'rx' ? '任选' : '体育') + '</option>').join('');
+    const p = currentProbMeta(c, currentFlag, currentZy);
+    const probInline = isQueuePhase && (qd || cand)
+      ? '<span class="nx-inline-prob" style="color:' + (cand ? 'var(--nx-amber)' : qd.qRemaining > 0 ? 'var(--nx-green)' : 'var(--nx-red)') + '">' + (cand ? '排队第' + cand.myPos : qd.qRemaining > 0 ? '余' + qd.qRemaining : '已满') + '</span>'
+      : '<span class="nx-inline-prob nx-card-inline-prob" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" style="color:' + probCssColor(p) + '">' + (p.percentLabel || p.label) + '</span>';
+    const addToDraftBtn = state.previewMode === 'draft' && state.savedDrafts[state.previewDraftIdx]
+      ? '<button class="nx-stage-btn nx-add-draft" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" title="加入正在编辑的草稿">+草稿</button>'
+      : '';
+    leftControls = '<select class="nx-type-select" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '">' + flagOpts + '</select>' +
+      '<select class="nx-zy-select" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '"><option value="3">3志愿</option><option value="2">2志愿</option><option value="1">1志愿</option></select>' +
+      probInline;
+    rightControls = addToDraftBtn +
+      '<button class="nx-stage-btn nx-add-stage" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '"' + (inStage ? ' disabled' : '') + '>' + (inStage ? '已暂存' : '暂存') + '</button>' +
+      '<button class="nx-select-btn" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '">选课</button>';
+  } else if (c.isCandidate && cand) {
+    const inStage = stageSet.has(c.code + '_' + String(c.seq || '0'));
+    leftControls = '<span class="nx-vol-info" style="color:var(--nx-amber)">排队第 ' + cand.myPos + ' 名 / 共 ' + cand.queueTotal + ' 人</span>';
+    rightControls = '<button class="nx-stage-btn nx-add-stage-sel" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-flag="' + typeCodeToFlag(cand.typeCode) + '" data-zy="' + (cand.zy || 3) + '"' + (inStage ? ' disabled' : '') + '>' + (inStage ? '已暂存' : '暂存') + '</button>' +
+      '<button class="nx-drop-btn" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '">删除</button>';
+  } else {
+    const inStage = stageSet.has(c.code + '_' + String(c.seq || '0'));
+    const aFlags = allowedFlags(defFlag);
+    const flagOpts = aFlags.map(f => '<option value="' + f + '"' + (defFlag === f ? ' selected' : '') + '>' + (f === 'bx' ? '必修' : f === 'xx' ? '限选' : f === 'rx' ? '任选' : '体育') + '</option>').join('');
+    const p = currentProbMeta(c, currentFlag, currentZy);
+    const probInline = isQueuePhase && (qd || cand)
+      ? '<span class="nx-inline-prob" style="color:' + (cand ? 'var(--nx-amber)' : qd.qRemaining > 0 ? 'var(--nx-green)' : 'var(--nx-red)') + '">' + (cand ? '排队第' + cand.myPos : qd.qRemaining > 0 ? '余' + qd.qRemaining : '已满') + '</span>'
+      : '<span class="nx-inline-prob nx-card-inline-prob" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" style="color:' + probCssColor(p) + '">' + (p.percentLabel || p.label) + '</span>';
+    leftControls = '<select class="nx-type-select" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '">' + flagOpts + '</select>' +
+      '<select class="nx-zy-select" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '"><option value="3">3志愿</option><option value="2">2志愿</option><option value="1">1志愿</option></select>' +
+      probInline;
+    rightControls = '<button class="nx-stage-btn nx-add-stage" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '"' + (inStage ? ' disabled' : '') + '>' + (inStage ? '已暂存' : '暂存') + '</button>' +
+      '<button class="nx-select-btn nx-queue-btn" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '">排队选课</button>';
+  }
+
+  return '<div class="nx-card' + (c.selected ? ' nx-selected' : '') + '" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-tid="' + esc(c.teacherId || '') + '" data-teacher="' + esc(c.teacher || '') + '">' +
+    '<div class="nx-card-shell">' +
+      '<div class="nx-card-top">' +
+        '<div class="nx-card-title-group">' +
+          (_org ? '<span class="nx-tag" style="color:#fff;background:' + (NX.ORIGIN_COLORS[_org] || '#666') + ';border:none">' + _org + '</span>' : '') +
+          '<span class="nx-card-name">' + esc(c.name) + '</span>' +
+          '<span class="nx-card-credit">' + c.credits + '学分</span>' +
+          '<span class="nx-card-code">' + esc(c.code) + (c.seq && c.seq !== '0' ? '-' + esc(c.seq) : '') + '</span>' +
+        '</div>' +
+        '<div class="nx-card-status">' + remPillHtml + statusPillHtml + '</div>' +
+      '</div>' +
+      '<div class="nx-card-facts">' + factParts.join('') + '</div>' +
+      conflictHtml +
+      '<div class="nx-card-mid">' +
+        '<div class="nx-card-desc">' +
+          '<div class="nx-card-desc-acts"><button class="nx-detail-btn" data-code="' + esc(c.code) + '" data-tid="' + esc(c.teacherId || '') + '">简介</button>' + tbHtml + '</div>' +
+          noteHtml +
+          '<div class="nx-card-detail"><div class="nx-card-detail-inner">' + detail + '</div></div>' +
+        '</div>' +
+        (statsHtml ? '<div class="nx-card-stats">' + statsHtml + '</div>' : '') +
+      '</div>' +
+      '<div class="nx-card-actions">' +
+        '<div class="nx-controls-left">' + leftControls + '</div>' +
+        '<div class="nx-controls-right">' + rightControls + '</div>' +
+      '</div>' +
+    '</div></div>';
+};
+
+// ─── 渐进渲染 + 事件委托 ─────────────────────────────────────
+
+// 通用课程查找（优先 Map 索引，回退线性扫）
+NX.getCourse = function (code, seq) {
+  const { courseMap, allCourses } = NX.state;
+  const k = code + '_' + NX.normSeq(seq || '0');   // 键归一（与 rebuildCourseMap 同域）
+  if (courseMap) { const hit = courseMap.get(k); if (hit) return hit; }
+  return allCourses.find(x => x.code === code && NX.normSeq(x.seq || '0') === k.split('_')[1]);
+};
+
+// 暂存/草稿行 → 池内数据源（Issue #33 定案）：课序精确优先；兜底必须「教师一致」
+// 或「该课号池内唯一」——绝不吃同名第一门（数据不完整池里第一门常是别的老师的课，
+// 概率/余量错标误导极强：用户实测王洪川 100% 被错标成刘烨 9%）。
+NX.courseForStage = function (c, pool) {
+  const r = NX._courseForStageCore(c, pool);
+  try {
+    const src2 = pool || NX.state.allCourses;
+    console.log(NX.TAG, '[NX-33] 决策', c.code + '_' + (c.seq || '0'),
+      '师=[' + (c.teacher || '') + '] 时=[' + String(c.time || '').slice(0, 16) + ']',
+      '→', r ? ('第' + (r.seq || '?') + '课序 师=[' + (r.teacher || '') + ']') : '缺省',
+      '| 池内同号 ' + src2.filter(x => x.code === c.code).length + ' 行');
+  } catch (e) {}
+  return r;
+};
+NX._courseForStageCore = function (c, pool) {
+  const src = pool || NX.state.allCourses;
+  const same = src.filter(x => x.code === c.code);
+  if (!same.length) return undefined;
+  const t = String(c.teacher || '').trim();
+  const seq = String(c.seq || '0');
+  const tm2 = s => String(s || '').replace(/\s+/g, '');
+  const time = tm2(c.time || '');
+  // 空时间不否证（回填前 time 可能还没解析出来）
+  const tOk = x => !t || (!!x.teacher &&
+    (x.teacher === t || x.teacher.includes(t) || t.includes(x.teacher)));
+  const seqOk = x => String(x.seq || '0') === seq;
+  const timeOk = x => !time || !tm2(x.time) ||
+    tm2(x.time).includes(time) || time.includes(tm2(x.time));
+  // ① 全信号一致：课序+教师（+时间不矛盾）
+  const full = same.find(x => seqOk(x) && tOk(x) && timeOk(x));
+  if (full) return full;
+  // ② 教师唯一 → 直接认（课序两套编号对不上是本系统老毛病，教师才是真身份）
+  const tHits = t ? same.filter(tOk) : [];
+  if (tHits.length === 1) return tHits[0];
+  // ③ 同师多课（同课号两三门，用户问的就是这个）→ 时间消歧 → 课序仲裁；
+  //    都分不出 → 诚实缺省，绝不冒认（宁可没概率，不显示别人的）
+  if (tHits.length > 1) {
+    return tHits.find(timeOk) || tHits.find(seqOk) || undefined;
+  }
+  // ④ 无教师信息：裸信课序。有教师但没命中 → 诚实缺省。
+  //    「池内唯一才兜」已废——唯一性是残缺池假象（stage 行补拉每课只合 1 行，
+  //    实测 10680101 池内同号 1 行=补拉拉回的刘烨行，王洪川 100% 错标 9%；
+  //    且假唯一会关闭自动回填门槛，全量爬取永远不触发）
+  if (!t) { const exact = same.find(seqOk); if (exact) return exact; }
+  return undefined;
+};
+
+// 暂存/草稿行 → 已选/候补状态：快照行是 storage 静态字段（addToStage /
+// addToCurrentDraft 只拷 code/seq/name/teacher/time/credits/flag/zy/note），
+// 不带 selected/isCandidate——须回池仲裁：courseForStage 定位池行判已选，
+// candidateCourses 判候补（键双层：快照键 → 池行键，两套课序号互通，
+// stageProbHtml 排队键同款）。返回 {type:'sel'} / {type:'cand',myPos,queueTotal} / null。
+NX.stageStatusOf = function (c) {
+  if (!c || !c.code) return null;
+  const cands = NX.state.candidateCourses || [];
+  const byKey = (code, seq) => cands.find(cc => cc.code === code && NX.normSeq(cc.seq || '0') === NX.normSeq(seq || '0'));
+  const ac = NX.courseForStage(c);
+  if (ac && ac.selected) return { type: 'sel' };   // 已选优先（队列里的陈旧候选行不作数）
+  const cand = byKey(c.code, c.seq) || (ac ? byKey(ac.code, ac.seq) : null);
+  if (cand) return { type: 'cand', myPos: cand.myPos || 0, queueTotal: cand.queueTotal || 0 };
+  return null;
+};
+
+// 状态徽章 HTML（暂存区/草稿行内用；配色与卡片 nx-tag-sel、预览课块一致）
+NX.stageStatusBadgeHtml = function (st) {
+  if (!st) return '';
+  if (st.type === 'sel') return '<span style="background:rgba(22,163,74,.095);color:#137347;padding:1px 8px;border-radius:8px;font-size:10px;font-weight:600;white-space:nowrap;flex:none">已选</span>';
+  return '<span style="background:rgba(217,119,6,.105);color:#9a5b08;padding:1px 8px;border-radius:8px;font-size:10px;font-weight:600;white-space:nowrap;flex:none">' + (st.myPos ? '排队第' + st.myPos + '/' + (st.queueTotal || '?') : '候选中') + '</span>';
+};
+
+NX.rebuildCourseMap = function () {
+  const m = new Map();
+  for (const c of NX.state.allCourses) m.set(c.code + '_' + NX.normSeq(c.seq || '0'), c);   // 键归一：两套前导零编号互通
+  NX.state.courseMap = m;
+};
+
+NX.renderCourses = function (list) {
+  const { state } = NX;
+  const $ = state.$;
+  const el = $('nextthuxk-list');
+  if (!el) return;
+  // state._lastRendered = list || [];   // 【教评#31冻结】唯一用途是教评批量拉号，已停
+  if (state.renderObserver) { state.renderObserver.disconnect(); state.renderObserver = null; }
+  state.renderList = list;
+  state.renderCursor = 0;
+  if (!list.length) { el.innerHTML = '<div class="nx-empty">暂无匹配课程</div>'; return; }
+  state.renderCtx = {
+    candMap: new Map(state.candidateCourses.map(cc => [cc.code + '_' + String(cc.seq || '0'), cc])),
+    stageSet: new Set(state.stageCart.map(s => s.code + '_' + String(s.seq || '0'))),
+  };
+  NX.bindCardDelegation(el);
+  el.innerHTML = '';
+  const sentinel = document.createElement('div');
+  sentinel.className = 'nx-render-sentinel';
+  el.appendChild(sentinel);
+  state.renderSentinel = sentinel;
+  NX.renderMoreCourses();
+  const io = new IntersectionObserver(entries => {
+    if (entries.some(en => en.isIntersecting)) NX.renderMoreCourses();
+  }, { root: el, rootMargin: '800px' });
+  io.observe(sentinel);
+  state.renderObserver = io;
+  // 【教评#31冻结】renderCourses 触发批量抓取
+  // try { if (typeof NX.fetchRatingsBatch === 'function') NX.fetchRatingsBatch(list.slice(0, 60).map(x => x.code)); } catch (e) {}
+};
+
+// 【特性冻结 2026-09-10】官方教评（#31）暂停：xgpg 端点对登录会话全 500（无登录态 curl 正常）。
+// // 教评徽章原地更新：评分逐门到位后只改徽章节点，不重建列表（保滚动位置）。
+// NX.updateRatingBadges = function () {
+//   const state = NX.state;
+//   const el = state.$ && state.$('nextthuxk-list');
+//   if (!el) return;
+//   const src = state.allCourses || [];
+//   const renderList = state.renderList || [];
+//   el.querySelectorAll('.nx-card[data-code]').forEach(card => {
+//     const code = card.dataset.code;
+//     const seq = String(card.dataset.seq || '0');
+//     const c = src.find(x => x.code === code && String(x.seq || '0') === seq)
+//       || renderList.find(x => x.code === code && String(x.seq || '0') === seq);
+//     if (!c) return;
+//     const head = card.querySelector('.nx-card-head');
+//     if (!head) return;
+//     const html = NX.xkBadgeHtml(c);
+//     const old = head.querySelector('.nx-jp-badge');
+//     if (!html) { if (old) old.remove(); return; }
+//     const tmp = document.createElement('div');
+//     tmp.innerHTML = html;
+//     const fresh = tmp.firstElementChild;
+//     if (!fresh) return;
+//     if (old) old.replaceWith(fresh);
+//     else {
+//       const credit = head.querySelector('.nx-card-credit');
+//       head.insertBefore(fresh, credit || null);
+//     }
+//   });
+// };
+
+
+NX.renderMoreCourses = function () {
+  const { state, courseCardHtml } = NX;
+  const { renderList, renderCursor, renderSentinel, renderCtx, renderObserver } = state;
+  if (!renderList || !renderSentinel) return;
+  if (renderCursor >= renderList.length) { if (renderObserver) renderObserver.disconnect(); return; }
+  const end = Math.min(renderCursor + NX.RENDER_CHUNK, renderList.length);
+  const parts = [];
+  for (let i = renderCursor; i < end; i++) parts.push(courseCardHtml(renderList[i], renderCtx));
+  renderSentinel.insertAdjacentHTML('beforebegin', parts.join(''));
+  // 【教评#31冻结】滚动渐进渲染进队
+  // try { if (typeof NX.fetchRatingsBatch === 'function') NX.fetchRatingsBatch(renderList.slice(renderCursor, end).map(x => x.code)); } catch (e) {}
+  state.renderCursor = end;
+  if (end >= renderList.length && renderObserver) renderObserver.disconnect();
+};
+
+// 事件委托：容器级 click/change 两个监听器，替代每批 8 次 querySelectorAll + 每按钮闭包
+NX.bindCardDelegation = function (el) {
+  if (el.dataset.nxDelegated) return;
+  el.dataset.nxDelegated = '1';
+  const { showCourseModal, submitCourse, dropCourse, changeVolunteer, addToStage, refreshSelected, showXkResult, baseFlag } = NX;
+  const { showReviewsModal } = NX;
+  const syncCardProb = node => {
+    const card = node.closest('.nx-card');
+    if (!card) return;
+    const course = NX.getCourse(card.dataset.code, node.dataset.seq);
+    if (!course || course.selected) return;
+    const flag = card.querySelector('.nx-type-select')?.value || baseFlag(course);
+    const zy = parseInt(card.querySelector('.nx-zy-select')?.value) || 3;
+    const meta = NX.currentProbMeta(course, flag, zy);
+    const line = card.querySelector('.nx-current-prob');
+    if (line) {
+      line.dataset.flag = flag;
+      line.dataset.zy = String(zy);
+      const pill = line.querySelector('.nx-prob-pill');
+      if (pill) {
+        const detail = meta.ratioLabel && meta.ratioLabel !== '无数据' ? ' · ' + meta.ratioLabel : '';
+        pill.textContent = meta.flagLabel + ' · ' + meta.zy + '志愿 · ' + (meta.percentLabel || meta.label) + detail;
+        pill.style.background = meta.bg;
+        pill.style.color = meta.color;
+        pill.classList.toggle('nx-prob-pill-muted', meta.prob < 0);
+      }
+    }
+    const inline = card.querySelector('.nx-card-inline-prob');
+    if (inline) {
+      inline.textContent = meta.percentLabel || meta.label;
+      inline.style.color = meta.prob < 0 ? 'var(--nx-faint)' : meta.prob >= 0.8 ? 'var(--nx-green)' : meta.prob >= 0.5 ? 'var(--nx-amber)' : 'var(--nx-red)';
+    }
+  };
+  el.addEventListener('click', e => {
+    if (e.target.closest('select, input, a')) return;
+    const btn = e.target.closest('button');
+    if (!btn) {
+      const card = e.target.closest('.nx-card');
+      if (card) card.classList.toggle('open');
+      return;
+    }
+    const cls = btn.classList;
+    if (cls.contains('nx-detail-btn')) {
+      showCourseModal(btn.dataset.code, btn.dataset.tid);
+    } else if (cls.contains('nx-tb-badge')) {
+      if (showReviewsModal) showReviewsModal(btn.dataset.code, btn.dataset.seq);
+      return;
+    } else if (cls.contains('nx-select-btn')) {
+      const actions = btn.closest('.nx-card-actions') || btn.parentElement;
+      const flag = actions.querySelector('.nx-type-select')?.value || 'bx';
+      const zy = actions.querySelector('.nx-zy-select')?.value || '3';
+      const origText = btn.textContent;
+      btn.disabled = true; btn.textContent = '提交中…';
+      submitCourse(btn.dataset.code, btn.dataset.seq, parseInt(zy), flag)
+        .then(res => { showXkResult(res); return res.ok ? refreshSelected() : null; })
+        .catch(err => showXkResult({ ok: false, msg: err.message }))
+        .finally(() => { btn.disabled = false; btn.textContent = origText; });
+    } else if (cls.contains('nx-drop-btn')) {
+      // 真实退课必须先过玻璃警告弹窗（用户令：有人没意识到退选是真的退了）
+      const origText = btn.textContent;
+      const code = btn.dataset.code, seq = btn.dataset.seq;
+      const row = NX.state.allCourses.find(x => x.code === code && NX.normSeq(x.seq || '0') === NX.normSeq(seq || '0'));
+      const nm = row ? row.name : code;
+      NX.confirmDrop(nm, code + '_' + String(seq || '0')).then(go => {
+        if (!go) return;
+        btn.disabled = true; btn.textContent = origText.includes('删除') ? '退出中…' : '退选中…';
+        dropCourse(code, seq)
+          .then(res => {
+            showXkResult(res);
+            // #36-5：成功即本地摘牌（不等 refreshSelected 网络往返——期间旧行
+            // 仍在屏上，退选按钮可再点，二连击会弹「选中表示删除」惊吓窗）
+            if (res.ok) {
+              NX.state.allCourses.forEach(x => {
+                if (x.code === code && NX.normSeq(x.seq || '0') === NX.normSeq(seq || '0')) { x.selected = false; x.isCandidate = false; x.zy = 0; }
+              });
+              if (NX.state.candidateCourses) NX.state.candidateCourses = NX.state.candidateCourses.filter(x => !(x.code === code && NX.normSeq(x.seq || '0') === NX.normSeq(seq || '0')));
+              try { NX.filterCourses(); } catch (e) { console.warn(NX.TAG, 're-render after drop:', e); }
+            }
+            return res.ok ? refreshSelected() : null;
+          })
+          .catch(err => showXkResult({ ok: false, msg: err.message }))
+          .finally(() => { btn.disabled = false; btn.textContent = origText; });
+      });
+    } else if (cls.contains('nx-add-draft')) {
+      const actions = btn.closest('.nx-card-actions') || btn.parentElement;
+      const flag = actions.querySelector('.nx-type-select')?.value || 'bx';
+      const zy = actions.querySelector('.nx-zy-select')?.value || '3';
+      NX.addToCurrentDraft(btn.dataset.code, btn.dataset.seq, flag, zy);
+    } else if (cls.contains('nx-vol-btn')) {
+      const curZy = parseInt(btn.dataset.zy) || 1;
+      const targetZy = btn.dataset.dir === 'up' ? curZy - 1 : curZy + 1;
+      if (targetZy < 1) return;
+      btn.disabled = true;
+      changeVolunteer(btn.dataset.code, btn.dataset.seq, targetZy)
+        .then(res => { showXkResult(res); })
+        .catch(err => { showXkResult({ ok: false, msg: err.message }); })
+        // 成功/失败都回读一次：服务端可能已改而响应异常（token/模板文本误判），
+        // 界面必须回到真实志愿，不能停留在旧 ▲▼ 状态。
+        .then(() => refreshSelected().catch(err => {
+          console.warn(NX.TAG, 'refresh after volunteer change:', err);
+        }))
+        .finally(() => { btn.disabled = false; });
+    } else if (cls.contains('nx-add-stage')) {
+      const actions = btn.closest('.nx-card-actions') || btn.parentElement;
+      const flag = actions.querySelector('.nx-type-select')?.value || 'bx';
+      const zy = parseInt(actions.querySelector('.nx-zy-select')?.value) || 3;
+      addToStage(btn.dataset.code, btn.dataset.seq, flag, zy);
+      btn.textContent = '已暂存';
+      btn.disabled = true;
+    } else if (cls.contains('nx-add-stage-sel')) {
+      addToStage(btn.dataset.code, btn.dataset.seq, btn.dataset.flag || 'bx', parseInt(btn.dataset.zy) || 3);
+      btn.textContent = '已暂存';
+      btn.disabled = true;
+    }
+  });
+  el.addEventListener('change', e => {
+    const t = e.target;
+    if (t.classList && (t.classList.contains('nx-type-select') || t.classList.contains('nx-zy-select'))) {
+      syncCardProb(t);
+    }
+  });
+};
+
+// ─── Timetable Preview ────────────────────────────────────────
+
+NX.renderPreviewTT = function (courses, label) {
+  const { esc, state, typeCodeToFlag, calcProb, probBg, parseTimeSlots, handlePreviewRemove } = NX;
+  void NX.confirmDrop;
+  const { queueDataMap, isQueuePhase, candidateCourses } = state;
+  const $ = state.$;
+  const el = $('nextthuxk-preview-tt');
+  const info = $('nextthuxk-preview-info');
+  const sumEl = $('nx-pv-summary');
+  const confPill = $('nx-pv-conflict-pill');
+  const resetBtn = $('nextthuxk-preview-reset');
+  if (!el) return;
+  if (info) {
+    info.textContent = label || '当前已选';
+    info.style.display = (label && label.startsWith('草稿「')) ? 'inline-flex' : 'none';
+  }
+  if (resetBtn) resetBtn.style.display = (label && label !== '当前已选') ? 'inline-flex' : 'none';
+  state.previewMode = (label === '当前已选') ? 'selected' : 'stage';
+  if (label && label.startsWith('草稿「')) state.previewMode = 'draft';
+  ['selected', 'stage', 'draft'].forEach(m => {
+    const b = $('nx-pv-mode-' + m);
+    if (b) b.classList.toggle('active', state.previewMode === m);
+  });
+  const manualEvents = state.manualEvents || [];
+  const cr = courses.reduce((s, c) => s + (c.credits || 0), 0);
+  if (sumEl) sumEl.textContent = courses.length + ' 门 · ' + cr + ' 学分';
+  if (NX.updateStudioStats) NX.updateStudioStats();
+
+  if (!courses.length && !manualEvents.length) {
+    if (confPill) {
+      confPill.textContent = '无时间冲突';
+      confPill.className = 'nx-conflict-pill is-ok';
+      confPill.style.display = 'none';
+    }
+    el.innerHTML = '<div class="nx-pv-empty">当前视图暂无课程，点击左侧课程卡片的「选课」或「暂存」即可实时预览周课表</div>';
+    return;
+  }
+  const raw = [];
+  const undet = [];
+  courses.concat(manualEvents).forEach((c, ci) => {
+    const lbl = c.teacher ? c.name + '(' + c.teacher + ')' : c.name;
+    let statusColor = '', probLabel = '', isCand = !!c.isCandidate;
+    const qKey = c.code + '_' + NX.normSeq(c.seq);
+    let qd = queueDataMap[qKey];
+    if (!qd) {
+      const _ac = NX.courseForStage(c);
+      if (_ac) {
+        qd = queueDataMap[_ac.code + '_' + NX.normSeq(_ac.seq)];
+        if (!qd && _ac.capacity > 0 && _ac.remaining !== undefined) qd = { qRemaining: _ac.remaining, qCapacity: _ac.capacity, qQueue: 0 };
+      }
+    }
+    const cand = candidateCourses.find(cc => cc.code === c.code && NX.normSeq(cc.seq) === NX.normSeq(c.seq || '0'));
+    const st = state.previewMode === 'selected' ? null : NX.stageStatusOf(c);
+    if (c.manual) {
+      probLabel = '自定义';
+    } else if (st && st.type === 'sel') {
+      probLabel = '已选';
+    } else if (st && st.type === 'cand') {
+      isCand = true;
+      probLabel = st.myPos ? '排队#' + st.myPos : '候选中';
+    } else if (c.isCandidate && cand && cand.myPos) {
+      isCand = true;
+      probLabel = '排队#' + cand.myPos;
+    } else if (c.isCandidate) {
+      isCand = true;
+      probLabel = '候选中';
+    } else if (isQueuePhase) {
+      if (state.previewMode === 'selected') {
+        probLabel = '已选';
+      } else if (qd) {
+        if (qd.qRemaining > 0) probLabel = '余' + qd.qRemaining;
+        else if (qd.qQueue > 0) probLabel = '队' + qd.qQueue + '人';
+        else probLabel = '已满';
+      }
+    } else if (state.previewMode === 'selected' && c.zy) {
+      const sf = typeCodeToFlag(c.typeCode);
+      const p = calcProb(c, sf, c.zy);
+      if (p.prob >= 0) { statusColor = p.color; probLabel = p.percentLabel || p.label; }
+    } else if ((state.previewMode === 'stage' || state.previewMode === 'draft') && c.flag && c.zy) {
+      const ac = NX.courseForStage(c) || NX.getCourse(c.code, c.seq);
+      if (ac) { const p = calcProb(ac, c.flag, c.zy); if (p.prob >= 0) { statusColor = p.color; probLabel = p.percentLabel || p.label; } }
+    }
+    const mk = (day, begin, end, tag, isClock) => ({
+      key: (c.code || 'm') + '_' + (c.seq || '0') + '_' + tag + '_' + day,
+      day, begin, end,
+      courseName: c.name || '',
+      label: lbl,
+      color: statusColor,
+      probLabel,
+      cand: isCand,
+      manual: !!c.manual,
+      isClock: !!isClock,
+      id: c.id,
+      code: c.code,
+      seq: c.seq || '0',
+      teacher: c.teacher || '',
+      time: c.time || '',
+      origin: NX.originOf(c.code),
+      tag,
+    });
+    let n = 0;
+    const _dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    const _slotNames = ['1-2节', '3-4节', '5-6节', '7-8节', '9-10节', '11-12节'];
+    parseTimeSlots(c.time).forEach(({ day, slot }) => {
+      const dNum = _dayNames.indexOf(day) + 1;
+      const sNum = _slotNames.indexOf(slot) + 1;
+      const r = NX.SLOT_RANGE[sNum - 1];
+      if (!dNum || !r) return;
+      raw.push(mk(dNum, r[0], r[1], '' + sNum, false));
+      n += 1;
+    });
+    if (!n && c.manual && c.begin && c.end && c.day && NX.pvToMin(c.begin) < NX.pvToMin(c.end)) {
+      raw.push(mk(c.day, NX.pvToMin(c.begin), NX.pvToMin(c.end), 'clock', true));
+      n += 1;
+    }
+    if (!n) {
+      NX.clockRangesOf(c.note || c.xkTextNote || '', c.time).forEach(cr2 => {
+        raw.push(Object.assign(mk(cr2.day, cr2.begin, cr2.end, 'c' + cr2.begin, true), { tag: cr2.tag }));
+        n += 1;
+      });
+    }
+    if (!n) {
+      undet.push({ lbl, ci, code: c.code, seq: c.seq || '0', credits: c.credits || 0, zy: c.zy || 0, manual: !!c.manual, id: c.id });
+    }
+    if (undet.some(u => !u.manual) && NX.backfillSelTimes && !NX._undetBfT) {
+      NX._undetBfT = setTimeout(() => { NX._undetBfT = null; NX.backfillSelTimes().catch(e => console.warn(NX.TAG, '已选时间回填失败:', e)); }, 800);
+    }
+  });
+
+  // 同日重叠分道 + 冲突计数（OneTHU Courses.tsx 同款重叠簇算法）
+  const lanesOf = new Map();
+  let overlaps = 0;
+  for (let day = 1; day <= 7; day++) {
+    const list = raw.filter(b => b.day === day).sort((a, b) => a.begin - b.begin || a.end - b.end);
+    let cluster = [];
+    let clusterEnd = -1;
+    const flush = () => {
+      const ends = [];
+      for (const b of cluster) {
+        let lane = ends.findIndex(le => le <= b.begin);
+        if (lane === -1) { lane = ends.length; ends.push(b.end); }
+        else ends[lane] = b.end;
+        lanesOf.set(b.key, { lane, lanes: ends.length });
+      }
+      if (ends.length > 1) overlaps += ends.length - 1;
+      for (const b of cluster) {
+        const e = lanesOf.get(b.key);
+        if (e) lanesOf.set(b.key, { lane: e.lane, lanes: ends.length });
+      }
+      cluster = [];
+      clusterEnd = -1;
+    };
+    for (const b of list) {
+      if (cluster.length && b.begin >= clusterEnd) flush();
+      cluster.push(b);
+      clusterEnd = Math.max(clusterEnd, b.end);
+    }
+    flush();
+  }
+
+  if (confPill) {
+    confPill.style.display = 'inline-flex';
+    if (overlaps > 0) {
+      confPill.textContent = overlaps + ' 处时间冲突';
+      confPill.className = 'nx-conflict-pill is-err';
+    } else {
+      confPill.textContent = '无时间冲突';
+      confPill.className = 'nx-conflict-pill is-ok';
+    }
+  }
+
+  // OneTHU 正式日程级 7 列周课表（周一至周日 · 整点网格线 · 一课一色纯白字块）
+  const PX = NX.PV_PX_PER_MIN;
+  let A0 = NX.PV_AXIS_BEGIN, A1 = NX.PV_AXIS_END;
+  for (const b of raw) { A0 = Math.min(A0, b.begin); A1 = Math.max(A1, b.end); }
+  A0 = Math.floor(A0 / 60) * 60;
+  A1 = Math.ceil(A1 / 60) * 60;
+  const H = Math.round((A1 - A0) * PX) + 8;
+  const hm = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  const todayIdx = (() => { const d = new Date().getDay(); return d === 0 ? 6 : d - 1; })();
+  const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  const dayCols = 7;
+
+  let gutterLabels = '';
+  let hLines = '';
+  for (let m = A0; m <= A1; m += 60) {
+    const y = Math.round((m - A0) * PX);
+    gutterLabels += '<span class="nx-pv-gutter-label" style="top:' + Math.max(2, y - 6) + 'px">' + hm(m) + '</span>';
+    hLines += '<div class="nx-pv-hline" style="top:' + y + 'px"></div>';
+  }
+  const dayHeaderCells = days.map((dn, i) => '<div class="nx-pv-day-cell' + (i === todayIdx ? ' is-today' : '') + '">' + dn + '</div>').join('');
+  const colBgs = days.map((_, i) => '<div class="nx-pv-col' + (i === todayIdx ? ' is-today' : '') + '" style="left:' + ((i * 100) / dayCols).toFixed(4) + '%;width:' + (100 / dayCols).toFixed(4) + '%"></div>').join('');
+
+  const blocksHtml = raw.map(b => {
+    const ln = lanesOf.get(b.key) || { lane: 0, lanes: 1 };
+    const laneW = 100 / ln.lanes;
+    const leftPct = (((b.day - 1) * 100) + ln.lane * laneW) / dayCols;
+    const widthPct = laneW / dayCols;
+    const top = Math.round((b.begin - A0) * PX) + 1;
+    const hgt = Math.max(24, Math.round((b.end - b.begin) * PX) - 3);
+    const compact = hgt < 42;
+    const blockColor = NX.pvColorOf(b.courseName || b.label);
+    const originHtml = b.origin ? '<span class="nx-tta-origin" style="background:' + (NX.ORIGIN_COLORS[b.origin] || '#444') + '">' + b.origin + '</span>' : '';
+    const subParts = (b.isClock || b.manual)
+      ? [hm(b.begin) + '–' + hm(b.end), b.tag && b.tag !== 'clock' ? b.tag : ''].filter(Boolean)
+      : [b.teacher, b.probLabel].filter(Boolean);
+    const subText = subParts.join(' · ');
+    const cls = 'nx-tta-b'
+      + (compact ? ' is-compact' : '')
+      + (b.cand ? ' is-cand' : '')
+      + (b.manual ? ' nx-tt-manual is-manual' : ' nx-tt-jump')
+      + (ln.lanes > 1 ? ' is-conflict' : '');
+    const styleBg = (!b.manual && !b.cand) ? ('background:' + blockColor + ';') : '';
+    const titleAttr = b.label + '（' + hm(b.begin) + '–' + hm(b.end) + '）' + (b.probLabel ? ' · ' + b.probLabel : '');
+    return '<div class="' + cls + '" style="top:' + top + 'px;height:' + hgt + 'px;left:calc(' + leftPct.toFixed(4) + '% + 2px);width:calc(' + widthPct.toFixed(4) + '% - 4px);' + styleBg + '"' +
+      (b.manual ? ' data-manual-id="' + esc(b.id) + '"' : ' data-code="' + esc(b.code) + '" data-seq="' + esc(b.seq) + '" data-teacher="' + esc(b.teacher || '') + '" data-time="' + esc(b.time || '') + '"') +
+      ' title="' + esc(titleAttr) + '">' +
+      '<div class="nx-pv-block-title">' + originHtml + (b.cand ? '[候补] ' : '') + esc(b.courseName || b.label) + '</div>' +
+      (!compact && subText ? '<div class="nx-pv-block-sub">' + esc(subText) + '</div>' : '') +
+      '<span class="nx-tta-x" title="移除">✕</span></div>';
+  }).join('');
+
+  let h = '<div class="nx-pv-board">' +
+    '<div class="nx-pv-weekdays"><div class="nx-pv-head-gutter"></div><div class="nx-pv-day-strip">' + dayHeaderCells + '</div></div>' +
+    '<div class="nx-pv-body"><div class="nx-pv-gutter" style="height:' + H + 'px">' + gutterLabels + '</div>' +
+    '<div class="nx-pv-canvas" style="height:' + H + 'px">' + colBgs + hLines + blocksHtml + '</div></div></div>';
+
+  if (undet.length) {
+    const bf = (NX.state && NX.state._bfStatus) || {};
+    const bfLine = undet.filter(u => !u.manual).map(u => bf[u.code] || '').filter(Boolean).join('，');
+    h += '<div class="nx-pv-strip">' +
+      '<span class="nx-pv-strip-lbl">时间未定（' + undet.length + ' 门）</span>' +
+      '<button type="button" id="nx-undet-retry" class="nx-stage-btn" style="padding:2px 8px;font-size:10.5px">重试解析</button>' +
+      (bfLine ? '<span style="font-size:11px;color:var(--nx-ink-soft)">' + esc(bfLine) + '</span>' : '') +
+      undet.map(u => '<span class="nx-tt-undet" data-code="' + esc(u.code) + '" data-seq="' + esc(u.seq) + '" title="点击移除">' +
+        esc(u.lbl) + ' · ' + u.credits + '学分' + (u.zy ? ' · 第' + u.zy + '志愿' : '') + ' <i>✕</i></span>').join('') +
+      '</div>';
+  }
+  if (manualEvents.length) {
+    h += '<div class="nx-pv-strip"><span class="nx-pv-strip-lbl">自定义占用</span>' +
+      manualEvents.map(e => {
+        const slots = parseTimeSlots(e.time || '');
+        const when = (e.begin && e.end)
+          ? '周' + '一二三四五六日'[(Number(e.day) || 1) - 1] + ' ' + e.begin + '–' + e.end
+          : slots.map(s => s.day + ' ' + s.slot).join('、');
+        return '<button type="button" class="nx-manual-chip" data-id="' + esc(e.id) + '" title="删除此占用">' + esc(e.name) + (when ? ' · ' + esc(when) : '') + ' ✕</button>';
+      }).join('') + '</div>';
+  }
+  el.innerHTML = h;
+  el.querySelectorAll('.nx-tta-x').forEach(x => {
+    x.onclick = ev => {
+      ev.stopPropagation();
+      const b = x.closest('.nx-tta-b');
+      if (!b) return;
+      if (b.dataset.manualId) NX.removeManualEvent(b.dataset.manualId);
+      else handlePreviewRemove(b.dataset.code, b.dataset.seq);
+    };
+  });
+  el.querySelectorAll('.nx-tta-b.nx-tt-jump').forEach(bEl => {
+    bEl.onclick = () => NX.jumpToCourse(bEl.dataset.code, bEl.dataset.seq, bEl.dataset.teacher, bEl.dataset.time);
+  });
+  const retryBtn = el.querySelector('#nx-undet-retry');
+  if (retryBtn) retryBtn.onclick = () => {
+    retryBtn.textContent = '查询中…';
+    const st = NX.state;
+    const tried = st._selTried || (st._selTried = new Map());
+    undet.filter(u => !u.manual).forEach(u => tried.set(u.code + '_' + (u.seq || '0'), 0));
+    st._bfScanP = null;
+    st._selBfLogged = false;
+    if (NX.backfillSelTimes) NX.backfillSelTimes().catch(e => console.warn(NX.TAG, '已选时间回填失败:', e));
+  };
+  el.querySelectorAll('.nx-tt-undet').forEach(chip => {
+    chip.onclick = () => handlePreviewRemove(chip.dataset.code, chip.dataset.seq);
+  });
+  el.querySelectorAll('.nx-manual-chip').forEach(chip => {
+    chip.onclick = () => NX.removeManualEvent(chip.dataset.id);
+  });
+};
+
+// 从课表预览定位到左侧课程列表。重置会隐藏目标课程的筛选条件，
+// 用课程号搜索后精确滚动到对应课序号。
+// 跳转语义（OneTHU jumpTo 定稿）：课号注入搜索栏并保持（无自动清词），
+// 重置筛选 → 服务端按课号精确搜索 → 结果渲染后高亮目标卡片 1.8s。
+// 随时查询版：不再依赖本地 courseMap（核心池只有已选/候补）。
+NX.jumpToCourse = function (code, seq, teacher, time) {
+  const { state } = NX;
+  const $ = state.$;
+  const search = $('nextthuxk-search');
+  const list = $('nextthuxk-list');
+  if (!search || !list || !code) return;
+  if (NX.cancelSearchInput) NX.cancelSearchInput();
+
+  state.activeGroup = null;
+  state.shadow.querySelectorAll('.nx-chip').forEach(chip => {
+    chip.classList.toggle('on', chip.dataset.f === 'all');
+  });
+  [
+    'nx-filter-credits', 'nx-filter-day', 'nx-filter-period',
+    'nx-filter-conflict', 'nx-filter-reviews', 'nx-sort-by',
+    'nx-filter-tongshi', 'nx-filter-feature', 'nx-filter-grade-filter',
+    'nx-filter-bksrem', 'nx-filter-yjsrem'
+  ].forEach(id => { const node = $(id); if (node) node.value = ''; });
+  const note = $('nx-filter-xknote');
+  if (note) note.value = '';
+
+  search.value = code;
+  state._jumpCode = code;
+  state._jumpSeq = seq || '0';
+  state._jumpTeacher = String(teacher || '').trim();
+  state._jumpTime = String(time || '').trim();
+  state._jumpPoolTried = false;   // 池渲染一次性保险丝（jumpToCourse 重置）
+  state._jumpAutoAll = true;   // 目标缺失且数据不完整时，允许自动补齐一轮（#33）
+  state._serverSig = null;   // 强制发新服务端查询（课号 → kch 精确）
+  NX.filterCourses();
+  NX.scheduleServerSearch(true);   // 跳转立即查（不等防抖）
+  list.scrollTop = 0;
+};
+
+// ─── Stage Cart Rendering ─────────────────────────────────────
+
+NX.stageProbHtml = function (c) {
+  const { state, calcProb } = NX;
+  const { isQueuePhase, queueDataMap } = state;
+  const ac = NX.courseForStage(c);
+  if (isQueuePhase) {
+    const qKey = c.code + '_' + NX.normSeq(c.seq);
+    let qd = queueDataMap[qKey];
+    if (!qd && ac) qd = queueDataMap[ac.code + '_' + NX.normSeq(ac.seq)];
+    if (!qd && ac && ac.capacity > 0 && ac.remaining !== undefined) {
+      qd = { qRemaining: ac.remaining, qCapacity: ac.capacity, qQueue: 0 };
+    }
+    if (qd) {
+      const cls = qd.qRemaining > 0 ? 'nx-tag-ok' : 'nx-tag-no';
+      return '<span class="nx-tag ' + cls + '">余 ' + qd.qRemaining + '/' + qd.qCapacity + '</span>' +
+        (qd.qQueue > 0 ? '<span class="nx-tag nx-tag-opt">队' + qd.qQueue + '人</span>' : '');
+    }
+    return '';
+  }
+  if (!ac) return '';
+  const p = calcProb(ac, c.flag || NX.baseFlag(ac), c.zy || 3);
+  if (p.prob < 0) return '<span class="nx-stage-prob is-muted">—</span>';
+  const cls = p.prob >= 0.8 ? 'is-hi' : p.prob >= 0.5 ? 'is-mid' : 'is-low';
+  return '<span class="nx-stage-prob ' + cls + '" title="' + NX.esc(p.ratioLabel || '') + '">' + (p.percentLabel || p.label) + '</span>';
+};
+
+NX.renderStageCart = function () {
+  const { esc, state, store, baseFlag, allowedFlags, detectConflicts, renderPreviewTT } = NX;
+  const { stageCart } = state;
+  const $ = state.$;
+  const el = $('nextthuxk-stage-list');
+  const cntBadge = $('nx-stage-tab-cnt');
+  const sumEl = $('nx-stage-summary');
+  if (cntBadge) {
+    cntBadge.textContent = String(stageCart.length);
+    cntBadge.classList.toggle('has-count', stageCart.length > 0);
+  }
+  if (NX.updateStudioStats) NX.updateStudioStats();
+  if (!el) return;
+  if (!stageCart.length) {
+    if (sumEl) sumEl.textContent = '0 门课程 · 0 个班次';
+    el.innerHTML = '<div class="nx-st">暂无暂存课程，点击课程卡片上的「暂存」加入对比</div>';
+    if ($('nextthuxk-stage-conflict')) $('nextthuxk-stage-conflict').innerHTML = '';
+    return;
+  }
+
+  // 按课号分组暂存箱（OneTHU StageSection 同款：同课多班次归为一组，清晰不杂乱）
+  const groupMap = new Map();
+  stageCart.forEach((c, i) => {
+    const bf = c.baseFlag || (() => { const ac = NX.courseForStage(c); return ac ? baseFlag(ac) : 'rx'; })();
+    const aFlags = allowedFlags(bf);
+    if (!aFlags.includes(c.flag)) { c.flag = aFlags[0]; store.set('stageCart', stageCart); }
+    const g = groupMap.get(c.code) || { code: c.code, name: c.name, credits: c.credits || 0, entries: [] };
+    g.entries.push({ c, i, aFlags });
+    if (!g.credits && c.credits) g.credits = c.credits;
+    groupMap.set(c.code, g);
+  });
+  const groups = [...groupMap.values()];
+  if (sumEl) sumEl.textContent = groups.length + ' 门课程 · ' + stageCart.length + ' 个班次';
+
+  el.innerHTML = groups.map(g => {
+    const multi = g.entries.length > 1;
+    const rowsHtml = g.entries.map(({ c, i, aFlags }) => {
+      const flOpts = aFlags.map(f => '<option value="' + f + '"' + (c.flag === f ? ' selected' : '') + '>' + (f === 'bx' ? '必修' : f === 'xx' ? '限选' : f === 'rx' ? '任选' : '体育') + '</option>').join('');
+      const zyOpts = [1, 2, 3].map(z => '<option value="' + z + '"' + (c.zy === z ? ' selected' : '') + '>' + z + '志愿</option>').join('');
+      const prob = NX.stageProbHtml(c);
+      const stBadge = NX.stageStatusBadgeHtml(NX.stageStatusOf(c));
+      return '<div class="nx-stage-sec">' +
+        '<div class="nx-stage-sec-top">' +
+          '<div class="nx-stage-sec-info nx-jumpable" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-teacher="' + esc(c.teacher || '') + '" data-time="' + esc(c.time || '') + '" title="点击按课号搜索此课程">' +
+            '<span class="nx-tag nx-tag-muted">' + esc(c.seq || '0') + '</span>' +
+            (c.teacher ? '<span class="nx-stage-teacher">' + esc(c.teacher) + '</span>' : '') +
+            (c.time ? '<span class="nx-fact-time">' + esc(c.time) + '</span>' : '') +
+            prob + stBadge +
+          '</div>' +
+          '<button class="nx-stage-rm" data-idx="' + i + '" title="移出暂存箱">✕</button>' +
+        '</div>' +
+        '<div class="nx-stage-sec-controls">' +
+          '<select class="nx-stage-flag-sel nx-zy-select" data-idx="' + i + '">' + flOpts + '</select>' +
+          '<select class="nx-stage-zy-sel nx-zy-select" data-idx="' + i + '">' + zyOpts + '</select>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    return '<div class="nx-stage-group">' +
+      '<div class="nx-stage-group-head">' +
+        '<div class="nx-stage-group-title nx-jumpable" data-code="' + esc(g.code) + '" data-seq="0" title="点击搜索全部班次">' +
+          '<span class="nx-stage-group-name">' + esc(g.name) + '</span>' +
+          '<span class="nx-card-code">' + esc(g.code) + '</span>' +
+          (g.credits ? '<span class="nx-stage-info">' + g.credits + '学分</span>' : '') +
+          (multi ? '<span class="nx-tag nx-tag-ele">' + g.entries.length + ' 个班次</span>' : '') +
+        '</div>' +
+      '</div>' +
+      rowsHtml +
+    '</div>';
+  }).join('');
+
+  el.querySelectorAll('.nx-jumpable').forEach(item => {
+    item.onclick = ev => { ev.stopPropagation(); NX.jumpToCourse(item.dataset.code, item.dataset.seq, item.dataset.teacher, item.dataset.time); };
+  });
+  el.querySelectorAll('.nx-stage-flag-sel').forEach(sel => {
+    sel.onchange = () => {
+      const i = parseInt(sel.dataset.idx);
+      stageCart[i].flag = sel.value;
+      store.set('stageCart', stageCart);
+      NX.renderStageCart();
+      if (state.previewMode === 'stage') renderPreviewTT(stageCart, $('nextthuxk-preview-info')?.textContent || '暂存区预览');
+    };
+  });
+  el.querySelectorAll('.nx-stage-zy-sel').forEach(sel => {
+    sel.onchange = () => {
+      const i = parseInt(sel.dataset.idx);
+      stageCart[i].zy = parseInt(sel.value);
+      store.set('stageCart', stageCart);
+      NX.renderStageCart();
+      if (state.previewMode === 'stage') renderPreviewTT(stageCart, $('nextthuxk-preview-info')?.textContent || '暂存区预览');
+    };
+  });
+  el.querySelectorAll('.nx-stage-rm').forEach(btn => {
+    btn.onclick = () => NX.removeFromStage(parseInt(btn.dataset.idx));
+  });
+  const cf = $('nextthuxk-stage-conflict');
+  if (cf) {
+    const conflicts = detectConflicts(stageCart);
+    if (conflicts.length) {
+      cf.innerHTML = conflicts.map(c =>
+        '<div class="nx-conflict-strip" style="margin-top:4px">时间冲突：' + esc(c.day) + ' ' + esc(c.slot) + ' — ' + esc(c.a) + ' 与 ' + esc(c.b) + '</div>'
+      ).join('');
+    } else cf.innerHTML = '<div class="nx-conflict-pill is-ok">✓ 暂存箱内无时间冲突</div>';
+  }
+  NX.scheduleProbBackfill();
+};
+
+// ─── 暂存/草稿概率自动回填（#33 跟进：概率不再要用户点一下才出现）──────────
+// 池里查不到的暂存/草稿课 → 按课号静默爬全量合并进池（同课号页数少，压力小，
+// 用户定案）；每课号每会话 2 次封顶；与查询管线互斥（跑动中延后，防把全量盖回去）。
+NX.scheduleProbBackfill = function () {
+  clearTimeout(NX._probBfTimer);
+  NX._probBfTimer = setTimeout(() => { NX._probBfTimer = null; NX.backfillStageProbs().catch(e => console.warn(NX.TAG, 'prob backfill:', e)); }, 700);
+};
+NX.backfillStageProbs = async function () {
+  const state = NX.state;
+  if (NX.waitInitialBrowse) await NX.waitInitialBrowse();
+  if (state.isQueuePhase) return;   // 排队阶段概率来自 queueDataMap，不吃池
+  if (state._loadingAll || state._ssBusy) {
+    state._probBfDeferred = (state._probBfDeferred || 0) + 1;
+    if (state._probBfDeferred < 20) NX.scheduleProbBackfill();
+    return;
+  }
+  state._probBfDeferred = 0;
+  const tried = state._probBfTried || (state._probBfTried = new Map());
+  const items = [];
+  // #36-6「概率开盲盒」：已选课也纳入回填——池内已选行若无志愿统计
+  // （只搜过其他课号的页，volMap 不覆盖），概率恒「无数据」，直到用户
+  // 点开详情才顺带拉到。挂载后静默补齐，与暂存/草稿同一套封顶节奏。
+  (state.allCourses || []).forEach(c => { if (c.selected && !c.manual) items.push(c); });
+  (state.stageCart || []).forEach(c => { if (!c.manual) items.push(c); });
+  (state.savedDrafts || []).forEach(d => (d.courses || []).forEach(c => { if (!c.manual) items.push(c); }));
+  const seen = new Set();
+  const need = [];
+  const hasVolData = x => {
+    const r = NX.courseForStage(x);
+    if (!r) return false;
+    return !!(r.volRequired || r.volElective || r.volOptional || r.volSports);
+  };
+  for (const c of items) {
+    if (seen.has(c.code)) continue;
+    seen.add(c.code);
+    if (hasVolData(c)) continue;                  // 池里已有且志愿统计到位
+    if ((tried.get(c.code) || 0) >= 2) continue;  // 两次封顶（失败多为会话问题，不刷屏）
+    need.push(c.code);
+  }
+  if (!need.length) return;
+  need.forEach(cd => tried.set(cd, (tried.get(cd) || 0) + 1));
+  for (const cd of need) {
+    try {
+      const res = await NX.serverSearchStorm({ kch: cd, forceAll: true });
+      const rows = res.rows || [];
+      if (rows.length && NX.mergeServerRows(rows)) NX.rebuildCourseMap();
+    } catch (e) { console.warn(NX.TAG, 'prob backfill crawl', cd, e); }
+  }
+  NX.renderStageCart();
+  NX.renderDrafts();
+  if (state.previewMode === 'stage' || state.previewMode === 'draft') {
+    try { NX.invalidatePreview(); NX.renderPreviewTT(NX.getPreviewCourses(), (state.$('nextthuxk-preview-info') || {}).textContent || ''); } catch (e) {}
+  }
+  // 仍有缺口（多个课号分轮补）→ 续跑
+  if (items.some(c => !c.manual && !NX.courseForStage(c) && (tried.get(c.code) || 0) < 2)) NX.scheduleProbBackfill();
+};
+
+// ─── Drafts Rendering ─────────────────────────────────────────
+
+// 草稿列表行不显示课余量（用户定案）：队列阶段返回空；预选阶段仍与暂存行同源
+// 委托 stageProbHtml——快照键 → 池行键（courseForStage 教师仲裁）→ 池行合成，
+// 三层兜底一处维护。
+NX.draftCourseProbHtml = function (c) {
+  if (NX.state.isQueuePhase) return '';
+  return NX.stageProbHtml(c);
+};
+
+NX.renderDrafts = function () {
+  const { esc, state, store, baseFlag, allowedFlags, renderPreviewTT, promoteDraft, deleteDraft, exportDraft } = NX;
+  const { savedDrafts } = state;
+  const $ = state.$;
+  const el = $('nextthuxk-drafts');
+  const cntBadge = $('nx-draft-tab-cnt');
+  if (cntBadge) {
+    cntBadge.textContent = String(savedDrafts.length);
+    cntBadge.classList.toggle('has-count', savedDrafts.length > 0);
+  }
+  if (NX.updateStudioStats) NX.updateStudioStats();
+  if (!el) return;
+  if (!savedDrafts.length) {
+    el.innerHTML = '<div class="nx-st">暂无已保存草稿，可在「暂存箱」中保存方案或点击右上角保存当前已选课表</div>';
+    return;
+  }
+  const { expandedDraft } = state;
+  el.innerHTML = savedDrafts.map((d, di) => {
+    const cr = d.courses.reduce((s, c) => s + (c.credits || 0), 0);
+    const dt = new Date(d.createdAt);
+    const exp = expandedDraft === di;
+    let courseList = '';
+    if (exp && d.courses.length) {
+      courseList = '<div class="nx-draft-courses">';
+      d.courses.forEach((c, ci) => {
+        const bf = c.baseFlag || (() => { const ac = NX.courseForStage(c); return ac ? baseFlag(ac) : 'rx'; })();
+        const aFlags = allowedFlags(bf);
+        if (!aFlags.includes(c.flag)) { c.flag = aFlags[0]; store.set('drafts', savedDrafts); }
+        const flOpts = aFlags.map(f => '<option value="' + f + '"' + (c.flag === f ? ' selected' : '') + '>' + (f === 'bx' ? '必修' : f === 'xx' ? '限选' : f === 'rx' ? '任选' : '体育') + '</option>').join('');
+        const zyOpts = [1, 2, 3].map(z => '<option value="' + z + '"' + (c.zy === z ? ' selected' : '') + '>' + z + '志愿</option>').join('');
+        const prob = NX.draftCourseProbHtml(c);
+        courseList += '<div class="nx-draft-row">' +
+          '<span class="nx-jumpable nx-draft-cname" data-code="' + esc(c.code) + '" data-seq="' + esc(c.seq || '0') + '" data-teacher="' + esc(c.teacher || '') + '" data-time="' + esc(c.time || '') + '" title="点击按课号搜索此课程">' + esc(c.name) + '</span>' +
+          '<span class="nx-stage-info">' + c.credits + '学分</span>' +
+          NX.stageStatusBadgeHtml(NX.stageStatusOf(c)) +
+          prob +
+          '<select class="nx-draft-flag nx-zy-select" data-di="' + di + '" data-ci="' + ci + '">' + flOpts + '</select>' +
+          '<select class="nx-draft-zy nx-zy-select" data-di="' + di + '" data-ci="' + ci + '">' + zyOpts + '</select>' +
+          '<button class="nx-draft-crm nx-stage-rm" data-di="' + di + '" data-ci="' + ci + '" title="从草稿移除">✕</button></div>';
+      });
+      courseList += '</div>';
+    }
+    const expIcon = exp ? '▾' : '▸';
+    return '<div class="nx-draft-card"><div class="nx-draft-head"><span class="nx-draft-name" style="cursor:pointer" data-toggle="' + di + '">' + expIcon + ' ' + esc(d.name) + '</span><span class="nx-draft-info">' + d.courses.length + ' 门 · ' + cr + ' 学分 · ' + (dt.getMonth() + 1) + '/' + dt.getDate() + '</span></div><div class="nx-draft-acts"><button class="nx-draft-view" data-idx="' + di + '">预览 &amp; 修改</button><button class="nx-draft-go" data-idx="' + di + '">提交选课</button><button class="nx-draft-export" data-idx="' + di + '">导出 JSON</button><button class="nx-draft-del" data-idx="' + di + '">删除</button></div>' + courseList + '</div>';
+  }).join('');
+  el.querySelectorAll('[data-toggle]').forEach(span => {
+    span.onclick = () => {
+      const idx = parseInt(span.dataset.toggle);
+      state.expandedDraft = expandedDraft === idx ? -1 : idx;
+      NX.renderDrafts();
+    };
+  });
+  // 草稿课名点击 → 课号注入搜索栏并按课号精确搜索（OneTHU jumpTo 语义）
+  el.querySelectorAll('.nx-jumpable').forEach(item => {
+    item.onclick = ev => { ev.stopPropagation(); NX.jumpToCourse(item.dataset.code, item.dataset.seq, item.dataset.teacher, item.dataset.time); };
+  });
+  el.querySelectorAll('.nx-draft-flag').forEach(sel => {
+    sel.onchange = () => {
+      const di = parseInt(sel.dataset.di), ci = parseInt(sel.dataset.ci);
+      savedDrafts[di].courses[ci].flag = sel.value;
+      store.set('drafts', savedDrafts);
+      NX.renderDrafts();
+      if (state.previewMode === 'draft' && state.previewDraftIdx === di) renderPreviewTT(savedDrafts[di].courses, '草稿「' + savedDrafts[di].name + '」预览');
+    };
+  });
+  el.querySelectorAll('.nx-draft-zy').forEach(sel => {
+    sel.onchange = () => {
+      const di = parseInt(sel.dataset.di), ci = parseInt(sel.dataset.ci);
+      savedDrafts[di].courses[ci].zy = parseInt(sel.value);
+      store.set('drafts', savedDrafts);
+      NX.renderDrafts();
+      if (state.previewMode === 'draft' && state.previewDraftIdx === di) renderPreviewTT(savedDrafts[di].courses, '草稿「' + savedDrafts[di].name + '」预览');
+    };
+  });
+  el.querySelectorAll('.nx-draft-crm').forEach(btn => {
+    btn.onclick = () => {
+      const di = parseInt(btn.dataset.di), ci = parseInt(btn.dataset.ci);
+      const name = savedDrafts[di].courses[ci].name;
+      if (!confirm('从草稿移除「' + name + '」？')) return;
+      savedDrafts[di].courses.splice(ci, 1);
+      NX.invalidatePreview();
+      store.set('drafts', savedDrafts);
+      NX.renderDrafts();
+      if (state.previewMode === 'draft' && state.previewDraftIdx === di) renderPreviewTT(savedDrafts[di].courses, '草稿「' + savedDrafts[di].name + '」预览');
+    };
+  });
+  el.querySelectorAll('.nx-draft-view').forEach(btn => {
+    btn.onclick = () => {
+      const idx = parseInt(btn.dataset.idx);
+      const d = savedDrafts[idx];
+      if (!d) return;
+      const stageCart = state.stageCart;
+      const same = stageCart.length === d.courses.length && stageCart.every(s => d.courses.some(c => c.code === s.code && NX.normSeq(c.seq || '0') === NX.normSeq(s.seq || '0')));   // 归一：前导零两套编号（tt-fix2 同族）
+      if (stageCart.length && !same && !confirm('暂存区已有 ' + stageCart.length + ' 门课程，载入草稿「' + d.name + '」将替换它们，继续？')) {
+        renderPreviewTT(d.courses, '草稿「' + d.name + '」预览');
+        NX.switchRightTab && NX.switchRightTab('preview');
+        return;
+      }
+      state.stageCart = d.courses.map(c => ({ ...c, seq: c.seq || '0', flag: c.flag || 'bx', zy: c.zy || 3 }));
+      store.set('stageCart', state.stageCart);
+      NX.invalidatePreview();
+      state.previewDraftIdx = -1;
+      NX.renderStageCart();
+      NX.filterCourses();
+      renderPreviewTT(state.stageCart, '暂存区预览');
+      NX.switchRightTab && NX.switchRightTab('preview');
+      NX.showXkResult({ ok: true, msg: '草稿「' + d.name + '」已载入暂存区，可直接修改' });
+    };
+  });
+  el.querySelectorAll('.nx-draft-go').forEach(btn => {
+    btn.onclick = () => {
+      const d = savedDrafts[parseInt(btn.dataset.idx)];
+      if (!d) return;
+      promoteDraft(d);   // 确认由 promoteDraft 内差量明细+终确认两级弹窗承担
+    };
+  });
+  el.querySelectorAll('.nx-draft-del').forEach(btn => {
+    btn.onclick = () => deleteDraft(parseInt(btn.dataset.idx));
+  });
+  el.querySelectorAll('.nx-draft-export').forEach(btn => {
+    btn.onclick = () => {
+      const d = savedDrafts[parseInt(btn.dataset.idx)];
+      if (d) exportDraft(d);
+    };
+  });
+  NX.scheduleProbBackfill();
+  };
+
+// ─── Course Detail Modal ──────────────────────────────────────
+
+NX.showCourseModal = async function (code, teacherId) {
+  const { esc, state, fetchCourseDetail } = NX;
+  const $ = state.$;
+  const mask = $('nextthuxk-modal');
+  const title = $('nextthuxk-modal-title');
+  const body = $('nextthuxk-modal-body');
+  const c = state.allCourses.find(x => x.code === code);
+  title.textContent = c ? c.name + '（' + code + '）' : code;
+  body.innerHTML = '<div class="nx-modal-loading"><span class="nx-spin"></span> 正在加载课程简介…</div>';
+  mask.classList.add('show');
+  // 【教评#31冻结】弹窗教师分布条整块（保留 ratingHtml 变量声明——下方模板引用它）
+  let ratingHtml = '';
+//   // try {
+//     const rows = await NX.fetchRatings(code).catch(() => null);
+//     if (rows === null) {
+//       ratingHtml = '<div style="font-size:11px;color:#b42332;padding:0 0 8px">官方教评获取失败（教务会话或网络），稍后重试</div>';
+//     } else if (rows.length === 0) {
+//       const uncovered = !NX.isRatingCovered(code);
+//       ratingHtml = '<div style="font-size:11px;color:var(--nx-ink-soft);padding:0 0 8px">' + (uncovered ? '外校课程不在本校教评范围' : '该课暂无官方教评数据') + '</div>';
+//     } else {
+//       ratingHtml = '<div style="border-bottom:1px solid var(--nx-line);padding:0 0 12px;margin-bottom:4px">'
+//         + '<div style="font-size:13px;font-weight:600;margin:0 0 8px">官方教评 · 选课学生推荐度（1-7 分）</div>'
+//         + rows.map(r => {
+//           const color = r.average >= 6 ? '#137347' : r.average >= 5 ? '#9a5b08' : '#b42332';
+//           const bar = r.distribution.map((v, i) => v > 0
+//             ? '<div title="' + (i + 1) + '分：' + v + '人" style="width:' + (v / Math.max(1, r.total) * 100).toFixed(2) + '%;height:8px;background:' + (i >= 5 ? '#137347' : i >= 3 ? '#9a5b08' : '#b42332') + ';opacity:' + (i >= 5 ? '.85' : i >= 3 ? '.75' : '.65') + '"></div>'
+//             : '').join('');
+//           return '<div style="margin-bottom:8px">'
+//             + '<div style="display:flex;align-items:baseline;gap:8px;font-size:12px">'
+//             + '<span style="font-weight:600">' + NX.esc(r.teacher || '（未署名教师）') + '</span>'
+//             + '<span style="color:' + color + ';font-weight:700">' + r.average.toFixed(2) + ' / 7</span>'
+//             + '<span style="color:var(--nx-ink-soft)">' + r.total + ' 人评分 · 高分率 ' + (r.highRatio * 100).toFixed(0) + '%</span></div>'
+//             + '<div style="display:flex;height:8px;border-radius:4px;overflow:hidden;margin-top:4px;background:var(--nx-line)">' + bar + '</div></div>';
+//         }).join('')
+//         + '<div style="font-size:11px;color:var(--nx-ink-soft);margin-top:4px">数据来自教务 xgpg 学生评教；绿=6/7 分，黄=4/5 分，红=1-3 分</div></div>';
+//     }
+//   } catch (e) {}
+  const fields = await fetchCourseDetail(teacherId, code);
+  if (!fields || !Object.keys(fields).length) {
+    body.innerHTML = ratingHtml + '<div class="nx-modal-loading">暂无课程简介信息</div>';
+    return;
+  }
+  const order = ['课程编号','课程名称','总学时数','总学分','课程内容简介','Course Description','考核安排','联系人','教材及参考书','上课教师','选课指导语','先修要求','教师教学特色','Office Hour','成绩评定标准','参考书'];
+  let html = ratingHtml;
+  for (const key of order) {
+    if (fields[key] && fields[key].length > 0) {
+      html += '<div class="nx-modal-row"><div class="nx-modal-label">' + esc(key) + '</div><div class="nx-modal-val">' + esc(fields[key]) + '</div></div>';
+    }
+  }
+  for (const [k, v] of Object.entries(fields)) {
+    if (!order.includes(k) && v && v.length > 0) {
+      html += '<div class="nx-modal-row"><div class="nx-modal-label">' + esc(k) + '</div><div class="nx-modal-val">' + esc(v) + '</div></div>';
+    }
+  }
+  body.innerHTML = html || '<div class="nx-modal-loading">暂无信息</div>';
+};
+
+// ─── Plan Coverage ────────────────────────────────────────────
+
+NX.checkPlanCoverage = function () {
+  const { state } = NX;
+  const { allCourses, stageCart, savedDrafts, planData } = state;
+  const codes = new Set();
+  const detail = {};
+  const collect = (list) => list.forEach(c => {
+    codes.add(c.code);
+    if (!detail[c.code]) detail[c.code] = c;
+  });
+  collect(allCourses.filter(c => c.selected));
+  collect(stageCart);
+  savedDrafts.forEach(d => collect(d.courses));
+  // 行解析：池内行优先，暂存/草稿自带行兜底（暂存项可能不在 allCourses）。
+  // 此前本地弱判据只查 department/attr——学生已选体育课但搜索行属性稀疏
+  // （attr/department 空）时 hasSports 恒 false → 体育必修 0/1，而左栏旧渲染
+  // 还是 1/1（左旧右新同时上屏，用户实录）。统一走 NX.isSportsCourse 判据
+  // （排除表+attr/typeLabel/typeCode+院系），暂存/草稿自带 flag=ty 也认。
+  const rowOf = (code) => allCourses.find(x => x.code === code) || detail[code] || null;
+  const isSports = (code) => {
+    const c = rowOf(code);
+    if (!c) return false;
+    if ((c.flag || '') === 'ty') return true;
+    return NX.isSportsCourse(c);
+  };
+  const hasSports = [...codes].some(isSports) || stageCart.some(c => isSports(c.code));
+  const isSecondLang = (code) => { const c = rowOf(code); return !!c && ((c.name || '').includes('第二外国语') || (c.name || '').includes('二外')); };
+  const hasSecondLang = [...codes].some(isSecondLang) || stageCart.some(c => isSecondLang(c.code));
+  const isAdvEnglish = (code) => { const c = rowOf(code); return !!c && ((c.name || '').includes('进阶读写') || (c.name || '').includes('进阶')); };
+  const hasAdvEnglish = [...codes].some(isAdvEnglish) || stageCart.some(c => isAdvEnglish(c.code));
+  const isBasicEnglish = (code) => { const c = rowOf(code); return !!c && ((c.name || '').includes('阅读写作') || (c.name || '').includes('听说交流')); };
+
+  return planData.map(p => {
+    let covered = codes.has(p.code);
+    let coveredBy = covered && detail[p.code] ? (detail[p.code].teacher || detail[p.code].name) : '';
+    if (!covered && (p.attr === '体育' || p.name.includes('体育') || (p.group || '').includes('体育'))) {
+      if (hasSports) { covered = true; coveredBy = '(已有体育课)'; }
+    }
+    if (!covered && /英语\(3\)/.test(p.name)) {
+      if (hasAdvEnglish) { covered = true; coveredBy = '(英语进阶读写)'; }
+      else if (hasSecondLang) { covered = true; coveredBy = '(第二外国语替代)'; }
+    }
+    if (!covered && /英语\([12]\)/.test(p.name)) {
+      if ([...codes].some(code => isBasicEnglish(code)) || stageCart.some(c => isBasicEnglish(c.code))) { covered = true; coveredBy = '(英语阅读写作/听说交流)'; }
+    }
+    return { ...p, covered, coveredBy };
+  });
+};
+
+NX.renderPlanView = function (searchQuery) {
+  const { esc, state } = NX;
+  const $ = state.$;
+  const el = $('nextthuxk-list');
+  const { planData } = state;
+  if (!planData.length) { el.innerHTML = '<div class="nx-empty">暂无培养方案数据</div>'; return; }
+  const coverage = NX.checkPlanCoverage();
+  const pf = state._planFilter || 'all';
+  const todoCnt = coverage.filter(p => !p.covered).length;
+  const reqCnt = coverage.filter(p => (p.attr || '').includes('必') || (p.group || '').includes('必')).length;
+  const covCnt = coverage.filter(p => p.covered).length;
+
+  let filtered = coverage;
+  if (pf === 'todo') filtered = filtered.filter(p => !p.covered);
+  else if (pf === 'req') filtered = filtered.filter(p => (p.attr || '').includes('必') || (p.group || '').includes('必'));
+  else if (pf === 'covered') filtered = filtered.filter(p => p.covered);
+  if (searchQuery) {
+    filtered = filtered.filter(p => p.name.toLowerCase().includes(searchQuery) || p.code.includes(searchQuery) || (p.attr || '').includes(searchQuery));
+  }
+  const groups = {};
+  filtered.forEach(p => { const g = p.group || p.attr || '其他'; if (!groups[g]) groups[g] = []; groups[g].push(p); });
+  const totalCr = coverage.reduce((s, c) => s + c.credits, 0);
+  const coveredCr = coverage.filter(c => c.covered).reduce((s, c) => s + c.credits, 0);
+  const pct = totalCr ? Math.min(100, Math.round((coveredCr / totalCr) * 100)) : 0;
+
+  let html = '<div class="nx-plan-hero">' +
+    '<div class="nx-plan-hero-head"><strong>培养方案进度：' + covCnt + '/' + coverage.length + '门 · ' + coveredCr + '/' + totalCr + '学分</strong><span class="nx-plan-hero-pct">' + pct + '%</span></div>' +
+    '<div class="nx-plan-bar"><div class="nx-plan-bar-fill" style="width:' + pct + '%"></div></div>' +
+    '<div class="nx-plan-filters">' +
+      '<button type="button" class="nx-plan-fchip' + (pf === 'all' ? ' on' : '') + '" data-pf="all">全部 · ' + coverage.length + '</button>' +
+      '<button type="button" class="nx-plan-fchip' + (pf === 'todo' ? ' on' : '') + '" data-pf="todo">待选 · ' + todoCnt + '</button>' +
+      '<button type="button" class="nx-plan-fchip' + (pf === 'req' ? ' on' : '') + '" data-pf="req">仅必修 · ' + reqCnt + '</button>' +
+      '<button type="button" class="nx-plan-fchip' + (pf === 'covered' ? ' on' : '') + '" data-pf="covered">已覆盖 · ' + covCnt + '</button>' +
+    '</div></div>';
+
+  const stagedByCode = new Map();
+  (state.stageCart || []).forEach(s => stagedByCode.set(s.code, (stagedByCode.get(s.code) || 0) + 1));
+
+  for (const [groupName, courses] of Object.entries(groups)) {
+    const gTotal = courses.reduce((s, c) => s + c.credits, 0);
+    const gCovered = courses.filter(c => c.covered).reduce((s, c) => s + c.credits, 0);
+    html += '<div class="nx-plan-group">' +
+      '<div class="nx-plan-group-hd"><span>' + esc(groupName) + '</span><span class="nx-plan-group-cr' + (gCovered >= gTotal ? ' is-done' : '') + '">' + gCovered + '/' + gTotal + '学分</span></div>' +
+      '<div class="nx-plan-group-list">';
+    courses.forEach(p => {
+      const stCnt = stagedByCode.get(p.code) || 0;
+      const ac = (state.allCourses || []).find(x => x.code === p.code);
+      const tb = ac && ac._tbRef && ac._tbRef.count ? '<span class="nx-plan-rate">★ ' + Number(ac._tbRef.avg).toFixed(1) + '(' + ac._tbRef.count + ')</span>' : '';
+      html += '<div class="nx-plan-item nx-jumpable" data-code="' + esc(p.code) + '" title="点击按课号查询班次">' +
+        '<span class="nx-plan-mark' + (p.covered ? ' is-ok' : ' is-todo') + '">' + (p.covered ? '✓' : '○') + '</span>' +
+        '<div class="nx-plan-item-info">' +
+          '<div class="nx-plan-item-name">' + esc(p.name) + '</div>' +
+          '<div class="nx-plan-item-meta">' +
+            '<span class="nx-card-code">' + esc(p.code) + '</span>' +
+            (p.attr ? '<span class="nx-tag nx-tag-req">' + esc(p.attr) + '</span>' : '') +
+            '<span class="nx-stage-info">' + p.credits + '学分</span>' +
+            (p.covered ? '<span class="nx-tag nx-tag-ok">' + esc(p.coveredBy || '已覆盖') + '</span>' : '') +
+            (stCnt ? '<span class="nx-tag nx-tag-ele">已暂存 ' + stCnt + ' 班</span>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="nx-plan-item-ops">' + tb + '<button type="button" class="nx-stage-btn nx-plan-go-btn">查班次</button></div>' +
+      '</div>';
+    });
+    html += '</div></div>';
+  }
+  if (!Object.keys(groups).length) {
+    html += '<div class="nx-empty">当前筛选下暂无培养方案课程</div>';
+  }
+  el.innerHTML = html;
+  try { NX.renderPlan(state.planData); } catch (e) {}
+  el.querySelectorAll('.nx-plan-fchip').forEach(btn => {
+    btn.onclick = () => { state._planFilter = btn.dataset.pf; NX.renderPlanView(searchQuery); };
+  });
+  el.querySelectorAll('.nx-jumpable').forEach(item => {
+    item.onclick = () => NX.jumpToCourse(item.dataset.code, '0');
+  });
+};
+
+NX.renderPlan = function (plan) {
+  const { esc, state, checkPlanCoverage } = NX;
+  const $ = state.$;
+  const el = $('nextthuxk-plan');
+  const coverage = checkPlanCoverage();
+  const groups = {};
+  coverage.forEach(c => { const g = c.group || c.attr || '其他'; if (!groups[g]) groups[g] = []; groups[g].push(c); });
+  if (el) {
+    el.innerHTML = Object.entries(groups).map(([name, items]) => {
+      const cr = items.reduce((s, c) => s + c.credits, 0);
+      const cov = items.filter(c => c.covered).reduce((s, c) => s + c.credits, 0);
+      return '<div class="nx-plan-card" data-g="' + esc(name) + '" title="点击在培养方案视图查看本组"><div class="nx-plan-num">' + cov + '<small>/' + cr + '学分</small></div><div class="nx-plan-lbl">' + esc(name) + ' (' + items.length + '门)</div></div>';
+    }).join('');
+    el.querySelectorAll('.nx-plan-card').forEach(card => {
+      card.onclick = () => {
+        const planChip = state.shadow.querySelector('.nx-chip[data-f="plan"]');
+        if (planChip) planChip.click();
+      };
+    });
+  }
+  const detail = $('nextthuxk-plan-detail');
+  const total = coverage.reduce((s, c) => s + c.credits, 0);
+  const totalCov = coverage.filter(c => c.covered).reduce((s, c) => s + c.credits, 0);
+  if (detail) detail.textContent = '共 ' + coverage.length + ' 门 · ' + totalCov + '/' + total + ' 学分已覆盖';
+  if (NX.updateStudioStats) NX.updateStudioStats();
+};
+
+// ─── Filters ──────────────────────────────────────────────────
+
+// ─── 列表过滤 v2（xk-1.5.1 随时查询，OneTHU dev 同款架构）──────────
+// 启动绝不整库预爬（原版 320 页目录 + 220 页志愿 ≈ 500+ 请求已删）：
+// 搜索一律服务器 kkxxSearch 随时查（GBK+风暴护栏）；已选/我的队列走本地
+// 核心池；浏览模式（空关键词）一页一请求翻页，绝不连发。
+/** 服务器查询条件指纹（filterCourses 与全量守卫共用——同指纹才允许互相
+ *  覆盖搜索结果；#33 实锤：loadAll 112 行全量被同查询的首页搜索降级回 20 行） */
+NX.serverSigOf = function () {
+  const state = NX.state, $ = state.$;
+  return JSON.stringify([
+    ($('nextthuxk-search')?.value || '').trim(), state.SEM, state._browsePage || 1,
+    $('nx-filter-tongshi')?.value || '', $('nx-filter-feature')?.value || '',
+    $('nx-filter-grade-filter')?.value || '', $('nx-filter-bksrem')?.value || '',
+    $('nx-filter-yjsrem')?.value || '', $('nx-filter-day')?.value || '',
+    $('nx-filter-period')?.value || '',
+  ]);
+};
+
+NX.cancelServerSearch = function (invalidate = true) {
+  clearTimeout(NX._ssTimer);
+  NX._ssTimer = null;
+  const state = NX.state;
+  const run = state._searchRun;
+  state._searchRun = null;
+  if (run) {
+    run.scope.abort(new DOMException('搜索已取消', 'AbortError'));
+    run.scope.dispose();
+  }
+  state._ssBusy = false;
+  state._loadingAll = false;
+  state._ssPending = false;
+  state._loadAllPending = false;
+  state._searchDeferred = false;
+  state._jumpCrawling = false;
+  if (invalidate) state._serverSig = null;
+};
+NX.beginSearchRun = function (forceAll = false) {
+  NX.cancelServerSearch(false);
+  const run = { scope: NX.searchScope({ forceAll }), sig: NX.serverSigOf() };
+  NX.state._searchRun = run;
+  return run;
+};
+NX.currentSearchRun = run => NX.state._searchRun === run && NX.serverSigOf() === run.sig;
+NX.checkSearchRun = function (run) {
+  if (!NX.currentSearchRun(run)) throw new DOMException('搜索已取消', 'AbortError');
+  NX.throwIfAborted(run.scope.signal);
+};
+NX.finishSearchRun = function (run) {
+  run.scope.dispose();
+  const current = NX.currentSearchRun(run);
+  if (NX.state._searchRun !== run) return false;
+  NX.state._searchRun = null;
+  NX.state._ssBusy = false;
+  NX.state._loadingAll = false;
+  return current;
+};
+NX.filterCourses = function () {
+  const { state, renderCourses, renderPlanView, lc, esc } = NX;
+  const $ = state.$;
+  const { allCourses, candidateCourses, activeGroup } = state;
+  const rawQ = $('nextthuxk-search').value;
+  const q = rawQ.toLowerCase();   // 用户输入不入缓存（中间态多），课程字段才走 lc
+  NX.updateSearchClear();
+  if (state._searchComposing) return;
+  const f = state.shadow.querySelector('.nx-chip.on')?.dataset.f || 'all';
+  if (f === 'plan') { NX.cancelServerSearch(false); renderPlanView(q); return; }
+
+  // —— 服务端条件指纹：这些变化 = 换一次服务器查询（OneTHU newSearch 语义）。
+  //    注意 f（chip）不入指纹：必修/限选/体育/可选/已选/队列全是本地过滤
+  //    （教务无对应参数），chip 切换即时生效不重查（v1.5.0 语义）。
+  //    conflict/credits/reviews/sort/xknote 同样只本地细化。
+  const serverSig = NX.serverSigOf();
+  const sigChanged = serverSig !== state._serverSig;
+  if (sigChanged) {
+    NX.cancelServerSearch(false);
+    state._searchError = '';
+    state._searchTotalPages = 0;
+    state._searchTotalRows = 0;
+  }
+  state._serverSig = serverSig;
+  // 必修/限选/体育也是本地池过滤（用户二十二报：v1.5.0 语义——chip 过滤
+  // 课程池而非当前搜索行；搜索行是浏览快照，attr 覆盖稀疏，滤完必空）
+  const localChip = f === 'selected' || f === 'queue' || f === 'required' || f === 'elective' || f === 'sports';
+
+  let list;
+  if (localChip) {
+    list = allCourses;
+    if (f === 'selected') {
+      const seen = new Set();
+      const candKeys = new Set(candidateCourses.map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+      list = list.filter(c => {
+        if (!c.selected && !c.isCandidate && !candKeys.has(c.code + '_' + NX.normSeq(c.seq || '0'))) return false;
+        const k = c.code + '_' + (c.seq || '0');
+        if (seen.has(k)) return false;
+        seen.add(k); return true;
+      });
+    } else if (f === 'queue') {
+      const qKeys = new Set(candidateCourses.map(c => c.code + '_' + (c.seq || '0')));
+      list = list.filter(c => qKeys.has(c.code + '_' + (c.seq || '0')));
+    }
+    // required/elective/sports：list 已是全池，走下面统一 chip 过滤
+  } else {
+    // —— 服务器随时查询路径：条件变了 → 调度查询 + 查询中提示（旧条件结果作废）
+    if (sigChanged) {
+      state._searchRows = null;
+      state._searchRowsFull = false;   // 换查询：旧全量标记作废
+      state._uiPage = 1;   // 新查询回第 1 页（OneTHU searchRunId 同款）
+      NX.scheduleServerSearch();
+      const listEl = $('nextthuxk-list');
+      if (listEl) {
+        listEl.innerHTML = '<div class="nx-empty"><span class="nx-spin"></span>&ensp;正在查询教务（服务器精确匹配 · 随时查询模式）…</div>';
+        return;
+      }
+    }
+    list = state._searchRows || [];
+    // 查询异常显式上屏（不再静默空白）：unknown 页 / 网络失败带原因 + 重试
+    if (!list.length && state._searchError) {
+      const listEl2 = $('nextthuxk-list');
+      if (listEl2) {
+        listEl2.innerHTML = '<div class="nx-empty nx-st err">' + esc(state._searchError) + '</div>' +
+          '<div style="text-align:center;padding:6px 0 2px"><button type="button" class="nx-stage-btn" id="nx-retry-search">重试</button></div>';
+        const rb = listEl2.querySelector('#nx-retry-search');
+        if (rb) rb.onclick = () => { state._serverSig = null; NX.filterCourses(); NX.scheduleServerSearch(true); };
+        return;
+      }
+    }
+  }
+  // 恒全量的只有已选/队列（OneTHU listRows 语义：跳转残留的课号/关键词
+  // 绝不能把队列视图清空）；必修/限选/体育池内 q 过滤照常（v1.5.0 同款）
+  const noQChip = f === 'selected' || f === 'queue';
+  if (q && !noQChip) list = list.filter(c => lc(c.name).includes(q) || c.code.toLowerCase().includes(q) || lc(c.teacher).includes(q));
+  if (f === 'available') list = list.filter(c => c.available);
+  else if (f === 'required') list = list.filter(c => c.attr === '必修' || c.typeLabel === '必修');
+  else if (f === 'elective') list = list.filter(c => c.attr === '限选' || c.typeLabel === '限选');
+  else if (f === 'sports') list = list.filter(c => NX.isSportsCourse(c));
+  if (activeGroup) list = list.filter(c => (c.group || c.attr) === activeGroup);
+  const cf = $('nx-filter-credits')?.value;
+  if (cf) {
+    if (cf === '5+') list = list.filter(c => c.credits >= 5);
+    else list = list.filter(c => c.credits === parseInt(cf));
+  }
+  const df = $('nx-filter-day')?.value;
+  const pf = $('nx-filter-period')?.value;
+  if (df || pf) {
+    // 正则预编译（原实现在 filter 回调内每门课 new RegExp，6000 次对象创建）
+    const bothRe = df && pf ? new RegExp(df + '-' + pf + '\\(') : null;
+    const dayRe = df ? new RegExp(df + '-\\d') : null;
+    const periodRe = pf ? new RegExp('\\d+-' + pf + '\\(') : null;
+    list = list.filter(c => {
+      if (!c.time) return false;
+      if (bothRe) return bothRe.test(c.time);
+      if (dayRe) return dayRe.test(c.time);
+      return periodRe.test(c.time);
+    });
+  }
+  const cf2 = $('nx-filter-conflict')?.value;
+  if (cf2) {
+    list = list.filter(c => {
+      const conflicts = NX.findPreviewConflicts(c);
+      return cf2 === 'noconflict' ? conflicts.length === 0 : conflicts.length > 0;
+    });
+  }
+  const tsVal = $('nx-filter-tongshi')?.value;
+  if (tsVal) {
+    const tsMap = { TS1: '人文课组', TS2: '社科课组', TS3: '艺术课组', TS4: '科学课组' };
+    list = list.filter(c => (c.tongshiGroup || '').includes(tsMap[tsVal] || ''));
+  }
+  const featVal = $('nx-filter-feature')?.value;
+  if (featVal) list = list.filter(c => (c.courseFeature || '').includes(featVal));
+  const gradeVal = $('nx-filter-grade-filter')?.value;
+  if (gradeVal) list = list.filter(c => (c.grade || '').includes(gradeVal));
+  const bksVal = $('nx-filter-bksrem')?.value;
+  if (bksVal === '>0') list = list.filter(c => (c.remaining || 0) > 0);
+  const yjsVal = $('nx-filter-yjsrem')?.value;
+  if (yjsVal === '>0') list = list.filter(c => (c.gradRemaining || 0) > 0);
+  const xkNote = ($('nx-filter-xknote')?.value || '').trim().toLowerCase();
+  if (xkNote) list = list.filter(c => lc(c.xkTextNote).includes(xkNote));
+  // ─── 社区评价筛选（thubook）───
+  const rv = $('nx-filter-reviews')?.value;
+  if (rv) {
+    const ok = c => {
+      const t = c._tbRef;
+      if (!t || !t.count) return false;
+      if (rv === 'has') return true;
+      if (rv === 'cnt5') return t.count >= 5;
+      if (rv === 'r45') return t.avg >= 4.5;
+      if (rv === 'r40') return t.avg >= 4;
+      if (rv === 'low') return t.avg <= 3;
+      return true;
+    };
+    list = list.filter(ok);
+  }
+  // ─── 排序（复制数组，绝不动 allCourses 本体顺序）───
+  const sortBy = $('nx-sort-by')?.value;
+  if (sortBy && list.length > 1) {
+    list = list.slice().sort((a, b) => {
+      const ta = a._tbRef && a._tbRef.count ? a._tbRef : null;
+      const tb = b._tbRef && b._tbRef.count ? b._tbRef : null;
+      const av = ta ? ta.avg : null, bv = tb ? tb.avg : null;   // 无点评恒排末尾
+      const ca = ta ? ta.count : -1, cb = tb ? tb.count : -1;
+      if (sortBy === 'rate_desc') return bv == null ? -1 : av == null ? 1 : (bv - av) || (cb - ca);
+      if (sortBy === 'rate_asc') return bv == null ? 1 : av == null ? -1 : (av - bv) || (ca - cb);
+      if (sortBy === 'cnt_desc') return cb - ca;
+      return 0;
+    });
+  }
+  // —— 分页（OneTHU 教务同款）：浏览模式 = 服务端翻页（一页一请求）；
+  //    搜索模式 = 本地翻页（已加载池在手，翻页零请求），总页数/总数用
+  //    服务端真值，未加载尾部页有不完整提示条 + 加载全部入口。
+  const so = NX.buildSearchOpts();
+  const searchMode = !localChip && !!(so.kch || so.kcm || so.weekday || so.section || so.grade
+    || so.rxklxm || so.kctsm || so.onlyAvailable || so.gradAvail);
+  let show = list;
+  if (searchMode) {
+    // 页码钳到筛选后实际页数（本地筛掉行后第N页可能越界出空页）
+    const totalPages = state._searchTotalPages || Math.max(1, Math.ceil(list.length / NX.PAGE_SIZE));
+    const page = Math.min(Math.max(1, state._uiPage || 1), Math.max(1, Math.ceil(list.length / NX.PAGE_SIZE)));
+    state._uiPage = page;
+    show = list.slice((page - 1) * NX.PAGE_SIZE, page * NX.PAGE_SIZE);
+  }
+  renderCourses(show);
+  NX.renderListFooter({ localChip, searchMode, list, show });
+};
+
+NX.PAGE_SIZE = 20;   // OneTHU 同款每页条数
+
+// 底部分页条 + 搜索结果捕捉（OneTHU 同款）：第N页/共M页（共K条记录）、
+// 上一页/下一页、跳至 GO、数据不完整提示 + 「加载当前关键词全部」。
+NX.renderListFooter = function (o) {
+  const { state } = NX;
+  const $ = state.$;
+  const listEl = $('nextthuxk-list');
+  if (!listEl || o.localChip || !o.list.length) return;
+  // 搜索模式翻到未加载的尾部页（OneTHU 同款提示；服务端总页数 > 本地已加载）
+  if (o.searchMode && !o.show.length) {
+    listEl.innerHTML = '<div class="nx-empty">此页未加载——点下方「加载当前关键词全部」后可查看</div>';
+  }
+  const mkBtn = (label, dis, onclick) => {
+    const b = document.createElement('button');
+    b.className = 'nx-stage-btn';
+    b.textContent = label;
+    b.disabled = !!dis;
+    b.onclick = onclick;
+    return b;
+  };
+  // 数据不完整提示（OneTHU 同款）：宽泛词只探测了前几页 → 显式补齐入口
+  if (o.searchMode && state._searchIncomplete && !state._jumpCrawling) {
+    const html = '<div class="nx-st" style="display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;padding:8px 0 2px;font-size:11px;color:#b8860b">' +
+      '数据不完整：已加载 ' + o.list.length + ' 门' +
+      (state._searchTotalPages > 0 ? '，教务共 ' + state._searchTotalPages + ' 页' : '') +
+      (state._searchTotalRows > 0 ? '（共 ' + state._searchTotalRows + ' 门）' : '') +
+      '<button type="button" class="nx-stage-btn nx-loadall" style="margin-left:6px"' + (state._loadingAll ? ' disabled' : '') + '>' +
+      (state._loadingAll ? '加载中…' : '加载当前关键词全部') + '</button></div>';
+    listEl.insertAdjacentHTML('afterbegin', html);
+    const lb = listEl.querySelector('.nx-loadall');
+    if (lb) lb.onclick = () => NX.loadAllSearch();
+  }
+  if (state._searchError) {
+    const warn = document.createElement('div');
+    warn.className = 'nx-st err';
+    warn.style.cssText = 'text-align:center;padding:8px 0 2px;font-size:11px';
+    warn.textContent = state._searchError;
+    listEl.prepend(warn);
+  }
+  const pager = document.createElement('div');
+  pager.style.cssText = 'display:flex;gap:8px;justify-content:center;align-items:center;padding:10px 0 4px;flex-wrap:wrap';
+  const cur = document.createElement('span');
+  cur.style.cssText = 'align-self:center;font-size:11px;color:var(--nx-faint)';
+  const goInput = document.createElement('input');
+  goInput.className = 'nx-inp';
+  goInput.style.cssText = 'width:52px;padding:2px 4px;font-size:11px;text-align:center';
+  goInput.placeholder = '页码';
+  let gotoPage, totalPages, curPage, nextDis;
+  if (o.searchMode) {
+    // 本地筛选（冲突/学分/文字说明/可选 chip/课组）生效时：显示满足全部
+    // 条件的已加载页数+条数（用户三十六报：不再挂关键词 alone 的教务总数）
+    const fNow = state.shadow.querySelector('.nx-chip.on')?.dataset.f || 'all';
+    const clientFiltered = fNow === 'available' || $('nx-filter-conflict')?.value
+      || $('nx-filter-credits')?.value || ($('nx-filter-xknote')?.value || '').trim()
+      || state.activeGroup;
+    if (clientFiltered) {
+      totalPages = Math.max(1, Math.ceil(o.list.length / NX.PAGE_SIZE));
+      curPage = Math.min(Math.max(1, state._uiPage || 1), totalPages);
+      gotoPage = n => { state._uiPage = Math.min(n, totalPages); NX.filterCourses(); };
+      nextDis = curPage >= totalPages;
+      cur.textContent = '第 ' + curPage + ' 页 / 共 ' + totalPages + ' 页（当前条件 ' + o.list.length + ' 条）';
+    } else {
+      totalPages = state._searchTotalPages || Math.max(1, Math.ceil(o.list.length / NX.PAGE_SIZE));
+      curPage = Math.min(Math.max(1, state._uiPage || 1), totalPages);
+      gotoPage = n => { state._uiPage = n; NX.loadSearchPageTo(n); NX.filterCourses(); };
+      nextDis = curPage >= totalPages;
+      cur.textContent = '第 ' + curPage + ' 页 / 共 ' + totalPages + ' 页' +
+        (!state._searchIncomplete ? '（' + (state._searchTotalRows > 0 ? state._searchTotalRows + ' 条记录' : o.list.length + ' 门') + '）' : '');
+    }
+  } else {
+    curPage = state._browsePage || 1;
+    totalPages = state._searchTotalPages || 0;
+    gotoPage = n => NX.browseGoto(n);
+    nextDis = !state._browseHasMore && !(totalPages > curPage);
+    cur.textContent = '第 ' + curPage + ' 页' +
+      (totalPages > 0 ? ' / 共 ' + totalPages + ' 页' : '') +
+      (state._searchTotalRows > 0 ? '（共 ' + state._searchTotalRows + ' 条记录）' : ' · 随时查询');
+  }
+  const doJump = () => {
+    const n = parseInt(goInput.value, 10);
+    goInput.value = '';
+    if (!Number.isFinite(n) || n < 1) return;
+    gotoPage(n);
+  };
+  goInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); doJump(); } };
+  pager.appendChild(mkBtn('‹ 上一页', curPage <= 1, () => gotoPage(curPage - 1)));
+  pager.appendChild(cur);
+  pager.appendChild(mkBtn('下一页 ›', nextDis, () => gotoPage(curPage + 1)));
+  pager.appendChild(goInput);
+  pager.appendChild(mkBtn('GO', false, doJump));
+  listEl.appendChild(pager);
+};
+
+// 搜索模式跳页补载（用户实录：课号查询共 2 页只探第 1 页——storm
+// exactCode probeTo=1——下一页把 _uiPage 置 2 后 filterCourses 又钳回已装载
+// 页 1，按钮永远「点了没反应」，页码却显示服务端总页数=「显示有误」）。
+// 目标页 > 已装载页 → 逐页补拉（单页 serverSearch，code_seq 去重并入），
+// 拉完回置目标页再渲染；GO 超界由钳制兜底，forceAll 仍走 loadAllSearch。
+NX.loadSearchPageTo = async function (target) {
+  const state = NX.state;
+  if (state._loadingAll || state._ssBusy) return;
+  const loaded = Math.ceil((state._searchRows || []).length / NX.PAGE_SIZE);
+  if (!target || target <= loaded) return;
+  const cap = state._searchTotalPages || 0;
+  const to = cap > 0 ? Math.min(target, cap) : target;
+  if (to <= loaded) return;
+  const run = NX.beginSearchRun(true);
+  state._loadingAll = true;
+  let finished = false;
+  try {
+    const selKeys = new Set(state.allCourses.filter(c => c.selected).map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+    const candKeys = new Set(state.candidateCourses.map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+    for (let p = loaded + 1; p <= to; p++) {
+      const res = await NX.serverSearch({ ...NX.buildSearchOpts(), page: p, signal: run.scope.signal, deadline: run.scope.deadline });
+      NX.checkSearchRun(run);
+      const rows = res.rows || [];
+      if (!rows.length) break;
+      const seen = new Set((state._searchRows || []).map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+      rows.forEach(r => {
+        const k = r.code + '_' + NX.normSeq(r.seq || '0');
+        r.selected = selKeys.has(k);
+        r.isCandidate = candKeys.has(k);
+        if (!seen.has(k)) { seen.add(k); (state._searchRows = state._searchRows || []).push(r); }
+      });
+      if (NX.mergeServerRows(rows)) NX.rebuildCourseMap();
+    }
+  } catch (e) {
+    if (NX.currentSearchRun(run) && e.name !== 'AbortError') state._searchError = '查询失败：' + e.message;
+  } finally { finished = NX.finishSearchRun(run); }
+  if (!finished) return;
+  state._uiPage = Math.min(to, Math.max(1, Math.ceil((state._searchRows || []).length / NX.PAGE_SIZE)));
+  NX.filterCourses();
+};
+
+// 「加载全部」（OneTHU loadAllSearch 同款）：forceAll 全量补齐探测页，
+// 结果沿用当前关键词的服务端真值，页码/条数刷新。
+NX.loadAllSearch = async function () {
+  const state = NX.state;
+  if (state._loadingAll) return;
+  if (state._ssBusy) { state._loadAllPending = true; return; }   // 管线跑动中：排队而非静默丢弃（#32）
+  const run = NX.beginSearchRun(true);
+  state._loadingAll = true;
+  let finished = false;
+  state._searchRowsFull = false;
+  NX.filterCourses();   // 提示条立即变「加载中…」
+  try {
+    const opts = NX.buildSearchOpts();
+    opts.forceAll = true;
+    opts.signal = run.scope.signal;
+    opts.deadline = run.scope.deadline;
+    const res = await NX.serverSearchStorm(opts);
+    NX.checkSearchRun(run);
+    const selKeys = new Set(state.allCourses.filter(c => c.selected).map(c => c.code + '_' + NX.normSeq(c.seq || '0')));   // 键归一：已选 '1' vs 搜索行 '01' → #43 标记丢失
+    const candKeys = new Set(state.candidateCourses.map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+    (res.rows || []).forEach(r => {
+      const k = r.code + '_' + NX.normSeq(r.seq || '0');
+      r.selected = selKeys.has(k);
+      r.isCandidate = candKeys.has(k);
+    });
+    state._searchRows = res.rows || [];
+    state._searchRowsFull = true;                       // 全量标记（同签名浅层搜索不得降级回写）
+    state._searchRowsFullTag = NX.serverSigOf();
+    // 同上：补齐页合并进会话池（暂存/详情/选课按钮一致可用）
+    if ((res.rows || []).length && NX.mergeServerRows(res.rows)) NX.rebuildCourseMap();
+    try { NX.renderStageCart(); } catch (e) {}   // 搜索落池后暂存余量徽章回刷（池行容量/余量刚被新行刷新）
+    // #32 定案：补齐后仍 < 服务端总数（翻页请求静默失败等）→ 保留提示可重试，
+    // 绝不假装补齐成功（旧版无条件清 flag = 「点了没效果」的误导来源之一）
+    const stillIncomplete = !!(res.totalRows && (res.rows || []).length < res.totalRows);
+    state._searchIncomplete = stillIncomplete;
+    if (stillIncomplete) {
+      console.warn(NX.TAG, 'load all: 仍不完整', (res.rows || []).length, '/', res.totalRows,
+        '——部分页请求失败，可重试「加载当前关键词全部」');
+    }
+    if (res.totalPages) state._searchTotalPages = res.totalPages;
+    if (res.totalRows) state._searchTotalRows = res.totalRows;
+    state._searchError = res.pageKind === 'unknown' ? String(res.htmlHead || '教务暂未返回可识别的课程结果，请重试。') : '';
+  } catch (e) {
+    if (NX.currentSearchRun(run) && e.name !== 'AbortError') state._searchError = '查询失败：' + e.message;
+  } finally { finished = NX.finishSearchRun(run); }
+  if (!finished) return;
+  state._jumpCrawling = false;
+  if (state._searchDeferred) {
+    state._searchDeferred = false;
+    // 查询未变：全量行就是答案 → 直接渲染+高亮。旧逻辑无条件重跑首页搜索，
+    // 把刚补齐的 112 行降级回 20 行，跳转高亮永远丢目标（#33 实锤主路径）
+    if (!(state._searchRowsFull && NX.serverSigOf() === state._searchRowsFullTag)) {
+      NX.scheduleServerSearch(true);
+      return;
+    }
+  }
+  NX.filterCourses();
+  NX.highlightJumpTarget();   // 跳转自动补齐路径：补齐后重入高亮（#33）
+};
+
+// 浏览模式跳页：置页码 → 作废指纹 → 重新走查询管线（一次一页）
+NX.beginInitialBrowse = function () {
+  const state = NX.state;
+  if (state._initialBrowsePending || state._initialBrowseDone) return;
+  state._initialBrowsePending = true;
+  state._initialBrowsePromise = new Promise(resolve => { state._initialBrowseResolve = resolve; });
+};
+
+NX.finishInitialBrowse = function (ok) {
+  const state = NX.state;
+  if (!state._initialBrowsePending) return;
+  state._initialBrowsePending = false;
+  state._initialBrowseDone = !!ok;
+  const resolve = state._initialBrowseResolve;
+  state._initialBrowseResolve = null;
+  if (resolve) resolve(!!ok);
+};
+
+NX.waitInitialBrowse = function () {
+  const state = NX.state;
+  return state._initialBrowsePending ? state._initialBrowsePromise : Promise.resolve(true);
+};
+
+NX.browseGoto = function (page) {
+  const state = NX.state;
+  const totalPages = state._searchTotalPages || 0;
+  state._browseRestore = state._browseRestore || {
+    page: state._browsePage || 1,
+    rows: (state._searchRows || []).slice(),
+    totalPages: state._searchTotalPages || 0,
+    totalRows: state._searchTotalRows || 0,
+    hasMore: state._browseHasMore,
+  };
+  state._browsePage = Math.max(1, totalPages > 0 ? Math.min(page, totalPages) : page);
+  state._serverSig = null;
+  NX.filterCourses();
+};
+
+// ─── 服务器随时查询调度（OneTHU 同款：输入 500ms 防抖，回车立即查）────
+// 查询模式（关键词/服务端筛选非空）→ 风暴护栏版多页探测；浏览模式（全空）
+// → 只取当前页 1 个请求。条件改变立即中止旧运行，回填以本次签名为准。
+// 课号路由（OneTHU Courses.tsx codeLike 规则，支持 PK/GPK/BW 外校课号）：
+// ≥5 位、无中文、含数字、字母数字连字符 → 课号（截「-」前段）；否则课名。
+NX.isCodeLike = function (kw) {
+  kw = String(kw || '').trim();
+  return kw.length >= 5 && !/[\u4e00-\u9fff]/.test(kw) && /\d/.test(kw) && /^[A-Za-z0-9][-A-Za-z0-9]*$/.test(kw);
+};
+NX.buildSearchOpts = function () {
+  const state = NX.state;
+  const $ = state.$;
+  const rawQ = ($('nextthuxk-search').value || '').trim();
+  const f = state.shadow.querySelector('.nx-chip.on')?.dataset.f || 'all';
+  const codeLike = NX.isCodeLike(rawQ);
+  return {
+    interactive: true,
+    // 课号注入搜索栏（OneTHU 定稿：课号保持，无自动清词）
+    kch: codeLike ? rawQ.split(/[-–]/)[0].trim() : '',
+    kcm: codeLike ? '' : rawQ,
+    weekday: $('nx-filter-day')?.value || '',
+    section: $('nx-filter-period')?.value || '',
+    grade: $('nx-filter-grade-filter')?.value || '',
+    rxklxm: $('nx-filter-tongshi')?.value || '',
+    kctsm: $('nx-filter-feature')?.value || '',
+    onlyAvailable: $('nx-filter-bksrem')?.value === '>0' || f === 'available',
+    gradAvail: $('nx-filter-yjsrem')?.value === '>0',
+  };
+};
+NX.runServerSearch = async function () {
+  const state = NX.state;
+  if (state._searchComposing) return;
+  if (state._ssBusy) { state._ssPending = true; return; }
+  if (state._loadingAll) { state._searchDeferred = true; return; }   // 补齐中：延后重跑，别把全量结果盖回去
+  const run = NX.beginSearchRun();
+  state._ssBusy = true;
+  let finished = false;
+  try {
+    {
+      const opts = NX.buildSearchOpts();
+      opts.signal = run.scope.signal;
+      opts.deadline = run.scope.deadline;
+      const queryMode = !!(opts.kch || opts.kcm || opts.weekday || opts.section || opts.grade
+        || opts.rxklxm || opts.kctsm || opts.onlyAvailable || opts.gradAvail);
+      if (!queryMode) opts.page = state._browsePage || 1;   // 浏览模式：单页
+      try {
+        let res = queryMode ? await NX.serverSearchStorm(opts) : await NX.serverSearch(opts);
+        NX.checkSearchRun(run);
+        const requestedPage = opts.page || 1;
+        const browsePageMismatch = result => !queryMode
+          && requestedPage > 1
+          && (result.totalPages || 0) > 0
+          && requestedPage > result.totalPages;
+        state._browseMismatch = false;
+        if (browsePageMismatch(res)) {
+          console.warn(NX.TAG, 'browse page mismatch:', requestedPage, '/', res.totalPages, 'retry once');
+          res = await NX.serverSearch({ ...opts, page: requestedPage });
+          NX.checkSearchRun(run);
+          if (browsePageMismatch(res)) {
+            state._browseMismatch = true;
+            throw new Error('browse pagination mismatch: page ' + requestedPage + ' > total ' + res.totalPages);
+          }
+        }
+        if (!queryMode) state._browseRestore = null;
+        if (!queryMode && state._initialBrowsePending && res.pageKind !== 'unknown') {
+          NX.finishInitialBrowse(res.pageKind === 'ok');
+        }
+        // 外校课号 p_kch 搜不到（教务课号索引不含 PK/GPK/BW 前缀课号，用户实测：
+        // 跳转/搜索框输入 BW3w0008 显示无结果）→ 池里有这门课（已选/暂存/跳转
+        // 来源都带课名）→ 自动换课名重搜，卡片/回填链路全恢复
+        if (queryMode && opts.kch && !(res.rows || []).length) {
+          const poolHit = state.allCourses.find(c => c.name && (c.code === opts.kch || c.code.startsWith(opts.kch)));
+          if (poolHit) {
+            console.log(NX.TAG, '课号 0 行 → 课名重搜:', opts.kch, '→', poolHit.name);
+            const res2 = await NX.serverSearchStorm(Object.assign({}, opts, { kch: '', kcm: poolHit.name }));
+            NX.checkSearchRun(run);
+            if ((res2.rows || []).length) { res = res2; opts.kcm = poolHit.name; }
+          }
+        }
+        // 搜索结果带核心池标记渲染（选中/候补徽章与按钮状态一致）
+        // 键归一：已选 '1' vs 搜索行 '01' → #43 标记丢失（PR #44 合并时回归，再修）
+        const selKeys = new Set(state.allCourses.filter(c => c.selected).map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+        const candKeys = new Set(state.candidateCourses.map(c => c.code + '_' + NX.normSeq(c.seq || '0')));
+        (res.rows || []).forEach(r => {
+          const k = r.code + '_' + NX.normSeq(r.seq || '0');
+          r.selected = selKeys.has(k);
+          r.isCandidate = candKeys.has(k);
+        });
+        // 同查询全量已在手（loadAllSearch 刚补齐 112 行）→ 浅层结果不回写：
+        // 回写会把全量列表降级回首页 20 行，跳转高亮随之丢目标（#33 实锤）。
+        // 全量行是同查询首页结果的超集，池也已含全部行，此处只需保持状态
+        const fullAlready = state._searchRowsFull &&
+          NX.serverSigOf() === state._searchRowsFullTag;
+        if (fullAlready) {
+          state._searchIncomplete = false;
+          state._searchError = '';
+        } else {
+          state._searchRows = res.rows || [];
+          state._browseHasMore = res.pageKind === 'ok' && (res.rows || []).length > 0;
+          // 搜索结果合并进会话池（暂存/简介/选课按钮即刻可用——否则 addToStage
+          // 的 allCourses.find 落空，搜索卡片点暂存静默无效；code_seq 去重，
+          // 池内已有行跳过，已选/队列 chip 按 selected/isCandidate 过滤不受污染）
+          if ((res.rows || []).length && NX.mergeServerRows(res.rows)) NX.rebuildCourseMap();
+          try { NX.renderStageCart(); } catch (e) {}   // 搜索落池后暂存余量徽章回刷（形策实锤：旧池行容量坏、新行真值被丢）
+          state._searchTotalPages = res.totalPages || 0;
+          state._searchTotalRows = res.totalRows || 0;
+          // 捕捉不完整（OneTHU 同款）：已加载 < 服务端总数 → 尾部页未探测，
+          // 分页条出「加载全部」补齐入口
+          state._searchIncomplete = queryMode && !!(res.totalRows && (res.rows || []).length < res.totalRows);
+          state._searchError = res.pageKind === 'unknown'
+            ? String(res.htmlHead || '教务暂未返回可识别的课程结果，请重试。')
+            : (res.pageKind === 'empty' ? '' : '');
+        }
+      } catch (e) {
+        if (!NX.currentSearchRun(run) || e.name === 'AbortError') return;
+        console.warn(NX.TAG, 'server search scheduled:', e);
+        state._searchRows = state._searchRows || [];
+        state._browseHasMore = false;
+        state._searchError = '查询失败：' + (e && e.message ? e.message : e);
+      }
+    }
+    if (state._browseMismatch && state._browseRestore) {
+      const restore = state._browseRestore;
+      state._browsePage = restore.page;
+      state._searchRows = restore.rows;
+      state._searchTotalPages = restore.totalPages;
+      state._searchTotalRows = restore.totalRows;
+      state._browseHasMore = restore.hasMore;
+      state._browseRestore = null;
+      state._searchError = '\u6559\u52a1\u8fd4\u56de\u5206\u9875\u5f02\u5e38\uff0c\u5df2\u4fdd\u7559\u539f\u9875\u7801';
+      run.sig = NX.serverSigOf();
+      state._serverSig = run.sig;
+    }
+    state._browseMismatch = false;
+  } finally {
+    finished = NX.finishSearchRun(run);
+    if (finished) NX.finishInitialBrowse(false);
+  }
+  if (!finished) return;
+  if (state._ssPending) { state._ssPending = false; NX.runServerSearch(); return; }
+  if (state._loadAllPending) { state._loadAllPending = false; NX.loadAllSearch(); return; }   // #32：排队的补齐
+  NX.filterCourses();   // sig 未变 → 直接渲染新结果（不再触发查询）
+  NX.highlightJumpTarget();
+};
+// 防抖入口（filterCourses 用）；immediate=true 时跳过防抖立即查（回车/跳转用）
+NX.scheduleServerSearch = function (immediate) {
+  clearTimeout(NX._ssTimer);
+  if (NX.state._searchComposing) { NX._ssTimer = null; return; }
+  NX._ssTimer = setTimeout(() => { NX._ssTimer = null; NX.runServerSearch(); }, immediate ? 0 : 500);
+};
+
+/** 跳转目标高亮（OneTHU jumpTo 定稿语义：课号注入搜索栏并保持，
+ *  高亮 1.8s 瞬时清除；无自动清词） */
+NX.highlightJumpTarget = function () {
+  const state = NX.state;
+  if (!state._jumpCode) return;
+  const $ = state.$;
+  const code = state._jumpCode, seq = state._jumpSeq || '0';
+  // 目标不在当前结果 → 不消费跳转意图：数据不完整时自动补齐一轮重试（#33）；
+  // 补齐后仍无 → 明确提示。绝不高亮同名第一门充数（正是本 bug 的误导根源）。
+  // 数据定位（渐进渲染：DOM 只渲到 renderCursor，按索引强制渲到目标条再滚）；
+  // 教师仲裁：同课号同课序多教师（课序骗人实锤）→ 定位到对的人
+  const list = state.renderList || [];
+  const jt = state._jumpTeacher || '';
+  const codeSeq = c => String(c.code || '') === String(code) &&
+    NX.normSeq(c.seq || '0') === NX.normSeq(seq);   // 键归一：课表块 seq '1' vs 搜索行 '01' → #33 跳转落空
+  const tOk = c => !jt || (!!c.teacher &&
+    (c.teacher === jt || c.teacher.includes(jt) || jt.includes(c.teacher)));
+  const time = state._jumpTime || '';
+  const tm2 = s2 => String(s2 || '').replace(/\s+/g, '');
+  const timeOk = c => !time || !tm2(c.time) ||
+    tm2(c.time).includes(time) || time.includes(tm2(c.time));
+  let idx = list.findIndex(c => codeSeq(c) && tOk(c) && timeOk(c));
+  if (idx === -1) idx = list.findIndex(c => codeSeq(c) && tOk(c));
+  if (idx === -1) idx = list.findIndex(codeSeq);
+  try {
+    console.log(NX.TAG, '[NX-33] 跳转', code + '_' + seq,
+      '师=[' + (state._jumpTeacher || '') + '] 时=[' + (state._jumpTime || '').slice(0, 16) + ']',
+      '→', idx >= 0
+        ? ('第' + (list[idx].seq || '?') + '课序 师=[' + (list[idx].teacher || '') + '] 时=[' + String(list[idx].time || '').slice(0, 16) + ']')
+        : '未命中(列表 ' + list.length + ' 行)');
+  } catch (e) {}
+  if (idx === -1) {
+    // 占位课序（培养方案等课号粒度入口 seq='0'）：列表已是该课全部课序 = 任务
+    // 完成，静默收尾（0 课序行多半不存在，别白爬全量+挂 30s 意图）
+    if (seq === '0' && list.some(c => String(c.code || '') === String(code))) {
+      state._jumpCode = null;
+      return;
+    }
+    // 池里已有该课号多行（概率回填等已爬全量进池）→ 直接用池数据渲染该课号
+    // 列表并重入高亮，绕开搜索管道全部竞态（deferred 重跑降级/浅层回写/
+    // 中途吞意图——#33 三层实锤全在这条管道上）。搜索栏已是该课号，sig 一致
+    // 不会触发重搜；用户之后改词 → sigChanged 正常作废
+    const poolRows = (state.allCourses || []).filter(x => x.code === code);
+    const poolHit = poolRows.find(x => NX.normSeq(x.seq || '0') === NX.normSeq(seq) && tOk(x)) ||
+      poolRows.find(x => NX.normSeq(x.seq || '0') === NX.normSeq(seq));
+    if (poolHit && poolRows.length > 1 && !state._jumpPoolTried) {
+      state._jumpPoolTried = true;   // 只试一次：重入再 miss 走放弃路径，绝不递归
+      try {
+        const PS = NX.PAGE_SIZE || 20;
+        const poolIdx = poolRows.indexOf(poolHit);
+        console.log(NX.TAG, '[NX-33] 跳转 → 池渲染', poolRows.length, '行, 目标在第',
+          Math.floor(poolIdx / PS) + 1, '页（本地翻页定位）');
+        state._searchRows = poolRows.slice();
+        state._searchRowsFull = true;
+        state._searchRowsFullTag = NX.serverSigOf();
+        state._searchIncomplete = false;
+        state._searchError = '';
+        state._uiPage = Math.floor(poolIdx / PS) + 1;   // 目标所在页——切片后必含目标
+        NX.filterCourses();
+        NX.highlightJumpTarget();
+      } catch (e) { console.warn(NX.TAG, 'jump pool render:', e); }
+      return;
+    }
+    // 池也没有 → 静默爬全量一轮（用户定案：课号检索页数少，压力小），
+    // 不弹提示不闪 banner；爬完仍无（课序真不在教务）才静默放弃
+    if (state._searchIncomplete && !state._loadingAll && state._jumpAutoAll) {
+      state._jumpAutoAll = false;
+      state._jumpCrawling = true;   // 爬取期间压住「数据不完整」banner（静默）
+      state._jumpAt = Date.now();
+      void NX.loadAllSearch();      // 补齐后 filterCourses → 本函数重入（_jumpCode 仍在）
+      return;
+    }
+    // 爬取中中途重入（volunteer 同步等触发的重渲染）：保留跳转意图等补齐，
+    // 30s 过期防陈旧意图串场（实测中途重入曾把 _jumpCode 吃掉，112 行
+    // 到位后反而没人高亮——两次「未命中」探针实锤）
+    if (state._jumpCrawling && Date.now() - (state._jumpAt || 0) < 30000) return;
+    state._jumpCode = null;
+    return;
+  }
+  state._jumpCode = null;
+  let guard = 0;
+  while (state.renderList === list && state.renderCursor <= idx && guard++ < 300) NX.renderMoreCourses();
+  requestAnimationFrame(() => {
+    const cards = [...($('nextthuxk-list')?.querySelectorAll('.nx-card') || [])];
+    const card = cards.find(c => c.dataset.code === String(code) &&
+      NX.normSeq(c.dataset.seq || '0') === NX.normSeq(seq) && tOk({ teacher: c.dataset.teacher || '' })) ||
+      cards.find(c => c.dataset.code === String(code) && NX.normSeq(c.dataset.seq || '0') === NX.normSeq(seq));
+    if (!card) return;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.add('nx-jump-target');
+    setTimeout(() => card.classList.remove('nx-jump-target'), 1800);
+  });
+};
+
+NX.updateSearchClear = function () {
+  const $ = NX.state.$;
+  const btn = $('nextthuxk-search-clear');
+  const hasValue = !!$('nextthuxk-search').value.trim();
+  btn.classList.toggle('show', hasValue);
+};
+
+NX.filterByGroup = function (g) {
+  NX.state.activeGroup = g;
+  NX.filterCourses();
+};
