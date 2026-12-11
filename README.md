@@ -21,11 +21,19 @@ npm start
 
 浏览器用校园认证返回的公钥加密密码，Server 接收密文并在内存中维护分离的校园会话。浏览器的 Cookie 保存随机会话标识。登录中的会话最多保留 10 分钟，已完成的会话最多保留 8 小时。进程重启后需要重新登录。认证与教务的请求目标受固定白名单限制，验证码由用户主动提交。
 
-## 托管
+## 0 元托管
 
-使用支持常驻 Node 的 PaaS，配置单实例、运行命令 `npm start` 和存活检查 `/health`。生产部署设置 `PUBLIC_ORIGIN` 为实际访问的 HTTPS 网址，平台提供 `PORT`。可设置高熵 `STORAGE_SCOPE_KEY`，为同一部署的浏览器存储命名空间增加独立密钥。配置后应保持该值稳定以继续读取现有暂存和草稿。密钥通过平台环境变量注入。若构建环境没有 `.git`，可用 `SOURCE_REVISION` 标记部署的 Git 提交。Dockerfile 可用于支持容器的平台。
+现有版本可以在支持 Node.js 22.18 以上的免费托管上运行。使用单实例，设置 `PUBLIC_ORIGIN` 为实际访问的 HTTPS 网址，并在平台支持时把 `/health` 设为存活检查。可通过环境变量设置并保留 `STORAGE_SCOPE_KEY`，便于同一部署继续读取浏览器中的暂存和草稿。如果部署环境没有 `.git`，`SOURCE_REVISION` 可以标记部署提交。
 
-Railway Hobby 可关闭 Serverless 并选择新加坡。DigitalOcean App Platform 可用小规格常驻服务。Fly.io 可以保留一台常驻实例。正式使用前应分别测量用户到站点、托管平台到 WebVPN 和教务入口的连通性。Portal、用户身份和选课操作只在用户自己的账号及正式选课流程允许时执行。
+### 不绑卡的个人部署
+
+[alwaysdata Free](https://www.alwaysdata.com/en/offers/) 面向个人用途，提供免费 `alwaysdata.net` 地址、256 MB 内存和 1 GB 空间。上传或拉取仓库，选用 [Node.js 24](https://help.alwaysdata.com/en/docs/web-hosting/languages/nodejs/configuration/)，在仓库目录运行 `npm ci --ignore-scripts`，然后用 `HOST` 和 `PORT` 指定面板为该站点分配的监听地址和端口，启动命令为 `npm start`。设置 [Idle time 为 `0`](https://help.alwaysdata.com/en/docs/web-hosting/sites/misc/) 可停用闲置停机。平台维护期间进程仍可能重启，免卡账号可能启用 [受限模式](https://help.alwaysdata.com/en/docs/admin-billing/profile/restricted-mode/)。
+
+### 接受验卡的免费容器
+
+[Northflank Developer Sandbox](https://northflank.com/pricing) 的免费配额包含常驻服务，开通需要验证付款方式。留在 Sandbox 计划内，用仓库的 Dockerfile 建立一个 [Combined Service](https://northflank.com/docs/v1/application/getting-started/build-and-deploy-your-code)，将 `3456` 设为 [公开 HTTP 端口](https://northflank.com/docs/v1/application/network/configure-ports)，用平台分配的 HTTPS 地址设置 `PUBLIC_ORIGIN`。
+
+以上是官方计划和配置说明。部署前先实测校园网、手机网络访问站点的速度，以及托管平台到清华认证入口的连通性。Server 模式运行在托管端时，教务请求走平台出口。本地直发需要让执行端运行在用户设备上。
 
 ## License
 
