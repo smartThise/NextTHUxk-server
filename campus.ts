@@ -19,6 +19,8 @@ export const SESSION_WINDOW = 8 * 60 * 60_000;
 
 type Fetch = typeof fetch;
 type Method = 'wechat' | 'mobile' | 'totp';
+type AuthForm = { action: string; referer: string; fields: Record<string, string> };
+type DoubleAuthResult = { result?: string; msg?: string; object?: unknown };
 const keyNode = (html: string) => DomUtils.findOne(el => el.attribs.id === 'sm2publicKey', parseDocument(html).children);
 
 type Step = 'locked' | 'password' | 'verify' | 'ready';
@@ -38,6 +40,7 @@ export function newSession(userId: string) {
     id: randomUUID(), userId, jar: new CookieJar(), expires: Date.now() + LOGIN_WINDOW,
     stage: 'vpn' as 'vpn' | 'selection', step: 'locked' as Step, finger: randomUUID(),
     challenge: null as { id: string; publicKey: string } | null,
+    authForm: null as AuthForm | null, otpReferer: '',
     methods: [] as Method[], base: SELECTION, semester: '', authBusy: false, lastCodeAt: 0,
     pending: 0, nextRequestAt: 0, blockedUntil: 0,
   };
@@ -144,8 +147,8 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     return /charset\s*[="']*\s*(?:gbk|gb2312|gb18030)/i.test(`${reply.contentType}\n${utf8.slice(0, 2048)}`)
       ? new TextDecoder('gb18030').decode(reply.body) : utf8;
   }
-  const post = (session: Session, url: string, fields: Record<string, string>) => request(session, url, {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(fields),
+  const post = (session: Session, url: string, fields: Record<string, string>, headers: Record<string, string> = {}) => request(session, url, {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', ...headers }, body: new URLSearchParams(fields),
   });
   async function selectionRequest(session: Session, base: string, route: string, init: RequestInit = {}) {
     const original = new URL(base + route);
@@ -169,10 +172,23 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     }
     throw new HttpError(502, '校园认证的跳转次数过多。');
   }
-  function challenge(session: Session, html: string) {
+  function challenge(session: Session, reply: Reply, html = text(reply)) {
     const node = keyNode(html);
     const key = node ? DomUtils.textContent(node).trim() : '';
     if (!/^(?:04)?[0-9a-f]{128}$/i.test(key)) throw new HttpError(502, '校园认证未返回有效公钥，请确认登录入口可访问。');
+    session.authForm = null;
+    if (new URL(reply.url).origin === ID) {
+      const nodes = parseDocument(html).children;
+      const form = DomUtils.findOne(el => el.name === 'form' && el.attribs.id === 'theform', nodes);
+      const action = new URL(form?.attribs.action || LOGIN, reply.url);
+      if (action.origin !== ID || action.pathname !== new URL(LOGIN).pathname || action.username || action.password) {
+        throw new HttpError(502, '校园身份认证表单地址发生变化，请稍后重试。');
+      }
+      const inputs = DomUtils.findAll(el => el.name === 'input' && el.attribs.type === 'hidden'
+        && Boolean(el.attribs.name) && !['singleLogin', 'deviceName'].includes(el.attribs.name), form?.children ?? []);
+      const fields = Object.fromEntries(inputs.map(el => [el.attribs.name, el.attribs.value ?? '']));
+      session.authForm = { action: action.href, referer: reply.url, fields };
+    }
     session.challenge = { id: randomUUID(), publicKey: key };
     session.step = 'password';
   }
@@ -187,15 +203,55 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       session.stage = 'vpn';
     }
     const response = await follow(session, `${VPN}/login?oauth_login=true`);
-    challenge(session, text(response));
+    challenge(session, response);
   }
-  async function requestMethods(session: Session) {
-    const response = JSON.parse(text(await post(session, OTP, { action: 'FIND_APPROACHES' })));
-    if (!response.object) throw new HttpError(502, '未能读取校园二次认证方式。');
-    session.methods = [];
-    if (response.object.hasWeChatBool) session.methods.push('wechat');
-    if (response.object.phone) session.methods.push('mobile');
-    if (response.object.hasTotp) session.methods.push('totp');
+  async function doubleAuth(session: Session, fields: Record<string, string>) {
+    const reply = await post(session, OTP, fields, {
+      Accept: 'application/json, text/plain, */*',
+      Origin: ID,
+      ...(session.otpReferer ? { Referer: session.otpReferer } : {}),
+      'X-Requested-With': 'XMLHttpRequest',
+    });
+    if (reply.redirect || reply.status === 401) {
+      session.step = 'locked';
+      throw new HttpError(401, '清华二次认证会话已失效，请重新登录。');
+    }
+    const body = text(reply);
+    try { return JSON.parse(body) as DoubleAuthResult; }
+    catch {
+      if (selectionAuthPage(body)) {
+        session.step = 'locked';
+        throw new HttpError(401, '清华二次认证会话已失效，请重新登录。');
+      }
+      throw new HttpError(502, '清华二次认证接口返回了无法识别的响应。');
+    }
+  }
+  async function requestMethods(session: Session, referer: string) {
+    if (new URL(referer).origin === ID) session.otpReferer = referer;
+    const response = await doubleAuth(session, { action: 'FIND_APPROACHES' });
+    if (response?.result !== 'success') {
+      if (/未知异常/.test(response?.msg ?? '')) {
+        throw new HttpError(401, '清华二次认证会话不可用（校方返回“未知异常”），请重新登录。');
+      }
+      if (/重新登录|会话|未登录|登录状态/.test(response?.msg ?? '')) {
+        throw new HttpError(401, '清华二次认证会话已失效，请重新登录。');
+      }
+      throw new HttpError(502, '清华认证服务拒绝返回二次认证方式，请重新登录。');
+    }
+    const methods: Method[] = [];
+    const supported = (value: unknown): value is Method => value === 'wechat' || value === 'mobile' || value === 'totp';
+    if (Array.isArray(response.object)) {
+      for (const option of response.object) {
+        const type = typeof option === 'string' ? option : option?.type ?? option?.name;
+        if (supported(type) && !methods.includes(type)) methods.push(type);
+      }
+    } else if (response.object && typeof response.object === 'object') {
+      const flags = response.object as Record<string, unknown>;
+      if (flags.hasWeChatBool) methods.push('wechat');
+      if (flags.phone) methods.push('mobile');
+      if (flags.hasTotp) methods.push('totp');
+    }
+    session.methods = methods;
     if (!session.methods.length) throw new HttpError(401, '账号当前没有可用的二次认证方式。');
     session.lastCodeAt = 0;
     session.step = 'verify';
@@ -221,6 +277,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     session.step = 'ready';
     session.expires = Date.now() + SESSION_WINDOW;
     session.methods = [];
+    session.otpReferer = '';
     return true;
   }
   function callbackTarget(session: Session, reply: Reply, html: string, successPage: boolean) {
@@ -248,15 +305,30 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     const html = text(reply);
     session.stage = 'selection';
     if (await acceptSelection(session, reply, html)) return;
-    if (keyNode(html)) { challenge(session, html); return; }
+    if (keyNode(html)) { challenge(session, reply, html); return; }
     throw new HttpError(502, '教务未返回可用的登录页面。');
   }
   async function finishLogin(session: Session, reply: Reply, verified = false) {
     const html = text(reply);
     if (await acceptSelection(session, reply, html)) return;
     const successPage = /登录成功|正在重定向|login (?:was )?successful/i.test(html);
+    if (!successPage && !verified) {
+      const nodes = parseDocument(html).children;
+      const note = DomUtils.findOne(el => el.attribs.id === 'msg_note', nodes);
+      const reason = note ? DomUtils.textContent(note).trim() : '';
+      if (/锁定|冻结/.test(reason)) throw new HttpError(401, '清华身份认证提示账号已锁定或冻结，请在官方入口查看。');
+      if (/图形验证码|图片验证码|验证码.{0,5}(?:错误|不正确|无效)/.test(reason)) {
+        throw new HttpError(401, '清华身份认证要求图形验证码，请在官方入口完成验证后再试。');
+      }
+      if (/账号|帐号|密码|用户名/.test(reason)) {
+        throw new HttpError(401, '清华未通过账号密码校验，请核对后重新登录。');
+      }
+      if (reason || DomUtils.findOne(el => el.name === 'form' && el.attribs.id === 'theform', nodes)) {
+        throw new HttpError(401, '清华返回了登录页面，尚未进入二次认证，请重新登录。');
+      }
+    }
     if (!successPage && !verified && /二次认证|doubleAuth|双因素/i.test(html)) {
-      await requestMethods(session);
+      await requestMethods(session, reply.url);
       return;
     }
     const finalUrl = campusURL(reply.url);
@@ -283,10 +355,15 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
   async function submitPassword(session: Session, id: string, ciphertext: string) {
     if (session.step !== 'password' || id !== session.challenge?.id) throw new HttpError(409, '该认证步骤已经失效，请重新登录。');
     if (!/^04[0-9a-f]{192,2048}$/i.test(ciphertext) || ciphertext.length % 2) throw new HttpError(400, '密码密文格式不正确。');
+    const form = session.authForm;
+    session.authForm = null;
     session.challenge = null;
     session.step = 'locked';
-    const fields = { i_user: session.userId, i_pass: ciphertext, fingerPrint: session.finger, fingerGenPrint: '', fingerGenPrint3: '', i_captcha: '' };
-    const reply = await post(session, LOGIN, fields);
+    const fields = {
+      ...form?.fields, i_user: session.userId, i_pass: ciphertext, sm2pass: ciphertext,
+      fingerPrint: session.finger, fingerGenPrint: '', fingerGenPrint3: '', i_captcha: '',
+    };
+    const reply = await post(session, form?.action || LOGIN, fields, { Origin: ID, ...(form?.referer ? { Referer: form.referer } : {}) });
     await finishLogin(session, reply.redirect ? await follow(session, reply.redirect) : reply);
   }
   function verifyMethod(session: Session, value: unknown): Method {
@@ -300,19 +377,20 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     if (method === 'totp') return;
     if (Date.now() - session.lastCodeAt < 60_000) throw new HttpError(429, '请等待一分钟后再发送验证码。', '60');
     session.lastCodeAt = Date.now();
-    const result = JSON.parse(text(await post(session, OTP, { action: 'SEND_CODE', type: method })));
-    if (result.result !== 'success') throw new HttpError(502, '校园服务未能发送验证码。');
+    const result = await doubleAuth(session, { action: 'SEND_CODE', type: method });
+    if (result?.result !== 'success') throw new HttpError(502, '校园服务未能发送验证码。');
   }
   async function verifyCode(session: Session, method: unknown, code: string) {
     const chosen = verifyMethod(session, method);
-    const result = JSON.parse(text(await post(session, OTP, { action: chosen === 'totp' ? 'VERITY_TOTP_CODE' : 'VERITY_CODE', vericode: code })));
-    if (result.result !== 'success') throw new HttpError(401, '验证码未通过，请核对后再试。');
+    const result = await doubleAuth(session, { action: chosen === 'totp' ? 'VERITY_TOTP_CODE' : 'VERITY_CODE', vericode: code });
+    if (result?.result !== 'success') throw new HttpError(401, '验证码未通过，请核对后再试。');
     session.step = 'locked';
     try {
-      if (typeof result.object?.redirectUrl !== 'string' || !result.object.redirectUrl.trim()) {
+      const redirectUrl = (result.object as { redirectUrl?: unknown } | null)?.redirectUrl;
+      if (typeof redirectUrl !== 'string' || !redirectUrl.trim()) {
         throw new HttpError(502, '统一身份认证未提供回跳地址。');
       }
-      await finishLogin(session, await follow(session, campusURL(result.object.redirectUrl, ID).href), true);
+      await finishLogin(session, await follow(session, campusURL(redirectUrl, ID).href), true);
     } catch (error) {
       if (error instanceof HttpError && error.retryAfter) {
         throw new HttpError(error.status, `验证码已通过。下一步：${error.message}`, error.retryAfter);

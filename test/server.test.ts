@@ -35,19 +35,43 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       return new Response(null, { status: 302, headers: { Location: ID + '/form' } });
     }
-    if (url.origin === ID && ['/form', '/selection-form'].includes(url.pathname)) return keyPage(0);
+    if (url.origin === ID && ['/form', '/selection-form'].includes(url.pathname)) {
+      return response(
+        `<form id="theform" action="/do/off/ui/auth/login/check"><span id="sm2publicKey">${keys[0].publicKey}</span>`
+        + '<input type="hidden" name="_csrf" value="fixture-csrf"><input type="hidden" name="singleLogin" value="true"></form>',
+        { 'set-cookie': 'id_only=mock; Secure; Path=/' },
+      );
+    }
     if (url.origin === ID && url.pathname.endsWith('/auth/login/check')) {
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       assert.equal(fields.get('i_user'), 'fixture-user');
       const encrypted = fields.get('i_pass') || '';
       assert.notEqual(encrypted, secret);
+      assert.equal(fields.get('sm2pass'), encrypted);
+      assert.equal(headers.get('origin'), ID);
+      if (!stage) {
+        assert.equal(fields.get('_csrf'), 'fixture-csrf');
+        assert.ok(!fields.has('singleLogin'));
+        assert.match(headers.get('referer') || '', /\/form$|\/selection-form$/);
+      }
       assert.equal(sm.sm2.doDecrypt(encrypted.slice(2), keys[stage].privateKey), secret);
+      if (handoff === 'rejected-password') {
+        return response('<form id="theform"><span id="msg_note">账号或密码错误</span></form><script src="/doubleAuth.bundle.js"></script>');
+      }
       if (!stage) { stage++; return response('需要二次认证'); }
       verified = true;
       return response('需要二次认证');
     }
     if (url.origin === ID && url.pathname === '/b/doubleAuth/login') {
-      if (fields.get('action') === 'FIND_APPROACHES') return Response.json({ result: 'success', object: { hasTotp: true } });
+      assert.equal(headers.get('origin'), ID);
+      assert.equal(headers.get('x-requested-with'), 'XMLHttpRequest');
+      assert.match(headers.get('referer') || '', /\/auth\/login\/check$/);
+      assert.match(headers.get('cookie') || '', /id_only=mock/);
+      if (fields.get('action') === 'FIND_APPROACHES') {
+        if (handoff === 'expired-methods') return Response.json({ result: 'error', msg: '未知异常', object: null });
+        const object = handoff === 'selection' ? [{ type: 'totp' }] : { hasTotp: true };
+        return Response.json({ result: 'success', object });
+      }
       assert.equal(fields.get('action'), 'VERITY_TOTP_CODE');
       return fields.get('vericode') === '123456'
         ? Response.json({ result: 'success', object: { redirectUrl: '/after-otp' } })
@@ -198,8 +222,8 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
   });
 });
 
-for (const handoff of ['selection', 'incomplete', 'expired']) {
-  test(`accepted 2FA handles the ${handoff} handoff`, async () => {
+for (const handoff of ['selection', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
+  test(`handles the ${handoff} authentication response`, async () => {
     await fixture(async (origin, requests) => {
       let cookie = '';
       const post = async (path: string, body: object) => {
@@ -212,10 +236,23 @@ for (const handoff of ['selection', 'incomplete', 'expired']) {
       };
       const start = await post('/api/login/start', { userId: 'fixture-user' }).then(response => response.json());
       assert.equal(start.service, 'selection');
-      const verify = await post('/api/login', {
+      assert.doesNotMatch(JSON.stringify(start), /fixture-csrf/);
+      const passwordResponse = await post('/api/login', {
         challengeId: start.challenge.id,
         ciphertext: '04' + sm.sm2.doEncrypt(secret, start.challenge.publicKey),
-      }).then(response => response.json());
+      });
+      const verify = await passwordResponse.json();
+      if (handoff === 'rejected-password' || handoff === 'expired-methods') {
+        assert.equal(passwordResponse.status, 401);
+        assert.equal(verify.restart, true);
+        if (handoff === 'rejected-password') {
+          assert.match(verify.error, /账号密码校验/);
+          assert.ok(!requests.some(url => url.pathname === '/b/doubleAuth/login'));
+        } else {
+          assert.match(verify.error, /二次认证会话不可用/);
+        }
+        return;
+      }
       assert.equal(verify.step, 'verify');
       assert.equal(verify.service, 'selection');
       const response = await post('/api/2fa', { method: 'totp', code: '123456' });
