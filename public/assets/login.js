@@ -13,12 +13,14 @@
   const reconnectButton = byId('reconnect');
   const signInButton = byId('sign-in');
   const webvpnButton = byId('sign-in-webvpn');
+  const trustInput = byId('trust-device');
   const names = { wechat: '微信验证码', mobile: '手机验证码', totp: '动态口令' };
   const sent = new Set();
   let password = '';
   let method = '';
   let available = [];
   let service = 'selection';
+  let unified = false;
   let verifiedService = '';
   let busy = false;
   let loginStarted = false;
@@ -46,6 +48,8 @@
     password = '';
     method = '';
     verifiedService = '';
+    unified = false;
+    if (trustInput) trustInput.checked = false;
     passwordInput.value = '';
     setPasswordVisible(false);
     codeInput.value = '';
@@ -86,23 +90,24 @@
     show(verification, verificationTitle(), verificationNote() + instruction);
     sendCode.hidden = method === 'totp';
     sendCode.textContent = sendCodeLabel();
-    byId('verify').textContent = service === 'vpn' ? '验证 WebVPN' : '验证并进入工作台';
+    byId('verify').textContent = service === 'vpn' && !unified ? '验证 WebVPN' : '验证并进入工作台';
     codeInput.value = '';
     codeInput.focus();
   }
 
   function verificationTitle() {
+    if (unified) return '清华统一登录验证';
     if (service === 'vpn') return '第 1 步：验证 WebVPN';
     return verifiedService === 'vpn' ? '第 2 步：验证教务选课' : '验证教务选课';
   }
 
   function verificationNote() {
-    if (service === 'selection' && verifiedService === 'vpn') return 'WebVPN 验证已通过。教务选课要求独立验证。';
+    if (!unified && service === 'selection' && verifiedService === 'vpn') return 'WebVPN 验证已通过。教务选课要求独立验证。';
     return '';
   }
 
   function sendCodeLabel() {
-    const context = service === 'vpn' ? ' WebVPN ' : '教务';
+    const context = unified ? '清华' : service === 'vpn' ? ' WebVPN ' : '教务';
     return `${sent.has(method) ? '重新发送' : '发送'}${context}验证码`;
   }
 
@@ -125,9 +130,10 @@
 
   async function advance(state, continuing = false) {
     if (state.service) service = state.service;
+    if (state.unified) unified = true;
     if (state.step === 'password') {
       if (!password || !state.challenge || !window.sm2?.doEncrypt) throw new Error('认证已中断，请重新登录。');
-      if (continuing) message('status', 'WebVPN 验证已通过，正在连接教务选课系统…');
+      if (continuing) message('status', '清华验证码已通过，正在连接教务选课系统…');
       const ciphertext = '04' + window.sm2.doEncrypt(password, state.challenge.publicKey);
       return advance(await post('/api/login', { challengeId: state.challenge.id, ciphertext }), continuing);
     }
@@ -149,7 +155,7 @@
   async function run(button, loading, progress, action, onError) {
     if (busy) return;
     const label = button.textContent;
-    const controls = new Set([button, signInButton, webvpnButton, sendCode, byId('verify'), restartButton, backMethods].filter(Boolean));
+    const controls = new Set([button, signInButton, webvpnButton, trustInput, sendCode, byId('verify'), restartButton, backMethods].filter(Boolean));
     busy = true;
     for (const control of controls) control.disabled = true;
     button.textContent = loading;
@@ -174,6 +180,17 @@
 
   passwordToggle.onclick = () => setPasswordVisible(passwordInput.type === 'password');
 
+  function getDeviceId() {
+    const key = 'nx-login-device';
+    try {
+      const existing = localStorage.getItem(key);
+      if (/^[a-f0-9]{32}$/.test(existing || '')) return existing;
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem(key, id);
+      return id;
+    } catch { return undefined; }
+  }
+
   form.onsubmit = event => {
     event.preventDefault();
     if (busy) return;
@@ -183,9 +200,16 @@
     setPasswordVisible(false);
     const viaWebVPN = webvpnButton && event.submitter === webvpnButton;
     const button = viaWebVPN ? webvpnButton : signInButton;
-    void run(button, '登录中…', viaWebVPN ? '正在连接 WebVPN…' : '正在连接教务认证…', async () => {
-      const data = { userId: byId('account').value.trim() };
-      if (viaWebVPN) data.route = 'webvpn';
+    const data = { userId: byId('account').value.trim() };
+    if (viaWebVPN) data.route = 'webvpn';
+    else if (trustInput) {
+      data.route = 'unified';
+      if (trustInput.checked) {
+        data.trustDevice = true;
+        data.deviceId = getDeviceId();
+      }
+    }
+    void run(button, '登录中…', viaWebVPN ? '正在连接 WebVPN…' : '正在连接清华统一认证…', async () => {
       await advance(await post('/api/login/start', data));
     }, error => restart(error.message));
   };
@@ -202,7 +226,7 @@
       await post('/api/2fa/send', { method });
       sent.add(method);
       sendCode.textContent = sendCodeLabel();
-      message('status', service === 'vpn' ? 'WebVPN 验证码已发送。' : '教务验证码已发送。');
+      message('status', `${unified ? '清华' : service === 'vpn' ? 'WebVPN' : '教务'}验证码已发送。`);
       codeInput.focus();
     }, error => {
       if (error.restart) restart(error.message);
@@ -213,13 +237,16 @@
   verification.onsubmit = event => {
     event.preventDefault();
     if (busy) return;
-    const submittedService = service === 'vpn' ? 'WebVPN' : '教务';
+    const submittedService = unified ? '清华' : service === 'vpn' ? 'WebVPN' : '教务';
     void run(byId('verify'), '验证中…', `已提交${submittedService}验证码，正在等学校校验…`, async () => {
       const state = await post('/api/2fa', { method, code: codeInput.value.trim() });
       verifiedService = service;
       codeInput.value = '';
       try { await advance(state, true); }
-      catch (error) { restart(`${submittedService}验证码已通过。${error.message}`); }
+      catch (error) {
+        if (error.reconnect) showReconnect(error.message);
+        else restart(`${submittedService}验证码已通过。${error.message}`);
+      }
     }, error => {
       if (error.reconnect) showReconnect(error.message.replace(/^验证码已通过。/, ''));
       else if (error.restart) restart(error.message.replace(/^验证码已通过/, `${submittedService}验证码已通过`));

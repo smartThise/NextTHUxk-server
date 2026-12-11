@@ -8,6 +8,8 @@ const VPN = 'https://webvpn.tsinghua.edu.cn';
 const ID = 'https://id.tsinghua.edu.cn';
 const LOGIN = `${ID}/do/off/ui/auth/login/check`;
 const ID_CONFIRM_PATH = '/do/off/ui/auth/login/checkSingle';
+const ID_SAVE_FINGER_PATH = '/b/doubleAuth/personal/saveFinger';
+const DEVICE_NAME = 'NextTHUxk 网页';
 const SELECTION_ID_FORM = `${ID}/do/off/ui/auth/login/form/8172c6fdda6516b4d31be37189ecf88b/1`;
 const VPN_LOGIN = `${VPN}/login?oauth_login=true`;
 const OAUTH = 'https://oauth.tsinghua.edu.cn';
@@ -22,6 +24,7 @@ export const SESSION_WINDOW = 8 * 60 * 60_000;
 
 type Fetch = typeof fetch;
 type Method = 'wechat' | 'mobile' | 'totp';
+type LoginRoute = 'direct' | 'webvpn' | 'unified';
 type AuthForm = { action: string; referer: string; fields: Record<string, string> };
 type DoubleAuthResult = { result?: string; msg?: string; object?: unknown };
 const keyNode = (html: string) => DomUtils.findOne(el => el.attribs.id === 'sm2publicKey', parseDocument(html).children);
@@ -38,10 +41,11 @@ export class HttpError extends Error {
   }
 }
 
-export function newSession(userId: string) {
+export function newSession(userId: string, route: LoginRoute = 'direct', trustDevice = false, deviceId?: string) {
   return {
     id: randomUUID(), userId, jar: new CookieJar(), expires: Date.now() + LOGIN_WINDOW,
-    stage: 'vpn' as 'vpn' | 'selection', step: 'locked' as Step, finger: randomUUID(),
+    stage: 'vpn' as 'vpn' | 'selection', step: 'locked' as Step, finger: deviceId || randomUUID().replaceAll('-', ''),
+    route, trustDevice, trustAttempted: false, trustedFinger: '', verifiedCode: false,
     challenge: null as { id: string; publicKey: string } | null,
     authForm: null as AuthForm | null, otpReferer: '',
     selectionRecovery: false, directTicketRecoveryTried: false,
@@ -297,15 +301,15 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
         throw new HttpError(502, '校园身份认证表单地址发生变化，请稍后重试。');
       }
       const inputs = DomUtils.findAll(el => el.name === 'input' && el.attribs.type === 'hidden'
-        && Boolean(el.attribs.name) && !['singleLogin', 'deviceName'].includes(el.attribs.name), form?.children ?? []);
+        && Boolean(el.attribs.name) && !['singlelogin', 'devicename', 'i_rememberme', 'radioval'].includes(el.attribs.name.toLowerCase()), form?.children ?? []);
       const fields = Object.fromEntries(inputs.map(el => [el.attribs.name, el.attribs.value ?? '']));
       session.authForm = { action: action.href, referer: reply.url, fields };
     }
     session.challenge = { id: randomUUID(), publicKey: key };
     session.step = 'password';
   }
-  async function start(session: Session, route: 'direct' | 'webvpn') {
-    if (route === 'webvpn') {
+  async function start(session: Session) {
+    if (session.route !== 'direct') {
       challenge(session, await follow(session, VPN_LOGIN));
       return;
     }
@@ -339,6 +343,9 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     }
   }
   async function requestMethods(session: Session, referer: string) {
+    if (session.route === 'unified' && session.verifiedCode) {
+      throw new HttpError(401, '清华这次仍要求教务独立认证，本次统一登录未能接续教务。');
+    }
     session.otpReferer = identityBase(new URL(referer)) ? referer : '';
     const response = await doubleAuth(session, { action: 'FIND_APPROACHES' });
     if (response?.result !== 'success') {
@@ -393,6 +400,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     session.methods = [];
     session.otpReferer = '';
     session.selectionRecovery = false;
+    session.trustedFinger = '';
   }
   async function acceptSelection(session: Session, reply: Reply, html: string) {
     const base = selectionBase(campusURL(reply.url));
@@ -441,6 +449,10 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       && Boolean(el.attribs.name) && !ignored.has(el.attribs.name.toLowerCase()), form.children);
     const fields = Object.fromEntries(inputs.map(el => [el.attribs.name, el.attribs.value ?? '']));
     fields.fingerPrint = session.finger;
+    if (session.trustedFinger) {
+      fields.i_rememberme = 'on';
+      fields.fingerGenPrint = fields.fingerGenPrint3 = session.trustedFinger;
+    }
     const confirmed = await post(session, action.href, fields, { Origin: action.origin, Referer: reply.url });
     return confirmed.redirect ? follow(session, confirmed.redirect, confirmed.url) : confirmed;
   }
@@ -617,7 +629,8 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     session.step = 'locked';
     const fields = {
       ...form?.fields, i_user: session.userId, i_pass: ciphertext, sm2pass: ciphertext,
-      fingerPrint: session.finger, fingerGenPrint: '', fingerGenPrint3: '', i_captcha: '',
+      fingerPrint: session.finger, fingerGenPrint: session.trustedFinger || '', fingerGenPrint3: session.trustedFinger || '', i_captcha: '',
+      ...(session.route === 'unified' && session.trustDevice && session.stage === 'vpn' ? { singleLogin: 'on', deviceName: DEVICE_NAME } : {}),
     };
     const action = form?.action || LOGIN;
     const reply = await post(session, action, fields, { Origin: new URL(action).origin, ...(form?.referer ? { Referer: form.referer } : {}) });
@@ -637,13 +650,33 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     const result = await doubleAuth(session, { action: 'SEND_CODE', type: method });
     if (result?.result !== 'success') throw new HttpError(502, '校园服务未能发送验证码。');
   }
+  async function registerTrustedDevice(session: Session, base: string, referer: string) {
+    if (session.route !== 'unified' || !session.trustDevice || session.trustAttempted) return;
+    session.trustAttempted = true;
+    try {
+      const result = await post(session, base + ID_SAVE_FINGER_PATH, {
+        fingerprint: session.finger, deviceName: DEVICE_NAME, radioVal: '是',
+        singleLogin: session.stage === 'vpn' ? 'on' : '',
+      }, { Origin: new URL(base).origin, Referer: referer, 'X-Requested-With': 'XMLHttpRequest' });
+      if (result.status !== 200) return;
+      const data: DoubleAuthResult = JSON.parse(text(result));
+      if (data.result === 'success' && typeof data.object === 'string'
+        && data.object.length > 0 && data.object.length <= 8192 && !/[\u0000-\u001f\u007f]/.test(data.object)) {
+        session.trustedFinger = data.object;
+      }
+    } catch (error) {
+      if (error instanceof HttpError && error.retryAfter) throw error;
+      // Registration is optional. Continue the verified return even if it fails.
+    }
+  }
   async function verifyCode(session: Session, method: unknown, code: string) {
     const chosen = verifyMethod(session, method);
     const result = await doubleAuth(session, { action: chosen === 'totp' ? 'VERITY_TOTP_CODE' : 'VERITY_CODE', vericode: code });
     if (result?.result !== 'success') throw new HttpError(401, '验证码未通过，请核对后再试。');
     session.step = 'locked';
+    session.verifiedCode = true;
     session.expires = Date.now() + LOGIN_WINDOW;
-    session.selectionRecovery = session.stage === 'selection';
+    session.selectionRecovery = session.stage === 'selection' || session.route === 'unified';
     try {
       const redirectUrl = (result.object as { redirectUrl?: unknown } | null)?.redirectUrl;
       if (typeof redirectUrl !== 'string' || !redirectUrl.trim()) {
@@ -661,6 +694,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       if (type === 'self' && identityBase(target) !== base) {
         throw new HttpError(502, '统一身份认证的提交地址与当前会话不一致。');
       }
+      await registerTrustedDevice(session, base, referer);
       try {
         const landing = type === 'self'
           ? await post(session, target.href, {}, { Origin: target.origin, Referer: new URL(referer).origin + servletPath(new URL(referer)) })

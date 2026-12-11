@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NextTHUxk · 登录</title>
   <link rel="icon" href="/workbench/icons/48.png">
-  <link rel="stylesheet" href="/assets/login.css">
+  <link rel="stylesheet" href="/assets/login.css?v=unified-login">
   <script defer src="/assets/site-notice.js"></script>
   <script defer src="/assets/sm2.js"></script>
-  <script defer src="/assets/login.js?v=direct-selection"></script>
+  <script defer src="/assets/login.js?v=unified-login"></script>
 </head>
 <body>
   <main class="login" aria-labelledby="title">
@@ -43,9 +43,13 @@
           </button>
         </div>
       </div>
+      <div class="trust-choice">
+        <label><input id="trust-device" type="checkbox" aria-describedby="trust-description"> 允许校方登记信任设备</label>
+        <p id="trust-description">用于复用这次验证。可在清华电子身份系统撤销。</p>
+      </div>
       <div class="actions">
-        <button class="primary" id="sign-in" type="submit">登录教务</button>
-        <button class="outline" id="sign-in-webvpn" type="submit">经 WebVPN 登录</button>
+        <button class="primary" id="sign-in" type="submit">统一登录</button>
+        <button class="outline" id="sign-in-webvpn" type="submit">WebVPN 备用</button>
       </div>
     </form>
 

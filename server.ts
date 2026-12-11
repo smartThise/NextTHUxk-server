@@ -113,6 +113,7 @@ export function createServer({
     challenge: session?.challenge ?? null,
     methods: session?.methods ?? [],
     ...(session?.step === 'password' || session?.step === 'verify' ? { service: session.stage } : {}),
+    ...(session?.route === 'unified' && (session.step === 'password' || session.step === 'verify') ? { unified: true } : {}),
     ...(session?.step === 'ready' ? { storageScope: storageScope(session.userId, scopeSecret), semester: session.semester || null } : {}),
   });
 
@@ -132,7 +133,7 @@ export function createServer({
         res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
       }
       if (pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
-        res.writeHead(200, { 'Content-Type': 'text/plain', 'X-NextTHUxk-Auth': 'school-return' });
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'X-NextTHUxk-Auth': 'unified-login' });
         res.end(method === 'HEAD' ? undefined : 'OK'); return;
       }
       if (method === 'GET' || method === 'HEAD') {
@@ -173,19 +174,23 @@ export function createServer({
         }
         const body = await readJson(req);
         if (pathname === '/api/login/start') {
-          const { userId, route = 'direct' } = body;
+          const { userId, route = 'direct', trustDevice = false, deviceId } = body;
           if (typeof userId !== 'string' || !/^[a-zA-Z0-9._-]{1,32}$/.test(userId)
-            || Object.keys(body).some(key => key !== 'userId' && key !== 'route')) {
+            || Object.keys(body).some(key => !['userId', 'route', 'trustDevice', 'deviceId'].includes(key))) {
             throw new HttpError(400, '请输入有效的学号或账号。');
           }
-          if (route !== 'direct' && route !== 'webvpn') throw new HttpError(400, '登录方式不正确。');
+          if (route !== 'direct' && route !== 'webvpn' && route !== 'unified') throw new HttpError(400, '登录方式不正确。');
+          if (typeof trustDevice !== 'boolean' || (trustDevice && route !== 'unified')
+            || (deviceId !== undefined && (!trustDevice || typeof deviceId !== 'string' || !/^[a-f0-9]{32}$/.test(deviceId)))) {
+            throw new HttpError(400, '设备信任选项不正确。');
+          }
           if (session?.authBusy) throw new HttpError(409, '上一条登录请求仍在处理。');
           if (session) removeSession(session.id);
           const now = Date.now();
           for (const [id, item] of sessions) if (item.expires <= now) removeSession(id);
           if (sessions.size >= 512) throw new HttpError(503, '会话已满，请稍后再试。', '30');
-          const next = newSession(userId);
-          await campus.start(next, route);
+          const next = newSession(userId, route, trustDevice, typeof deviceId === 'string' ? deviceId : undefined);
+          await campus.start(next);
           saveSession(next);
           setCookie(res, next.id, SESSION_WINDOW / 1000);
           json(res, 200, authState(next)); return;

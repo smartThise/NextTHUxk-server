@@ -22,9 +22,12 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
   const requests: URL[] = [];
   let stage = 0;
   let verified = false;
+  let codeAccepted = false;
   let pause = false;
   let selectionOpened = 0;
   let selectedChecked = 0;
+  const unified = handoff.startsWith('unified-');
+  const trusted = unified && handoff !== 'unified-no-consent';
   const fetchUpstream: typeof fetch = async (input, init) => {
     const wire = new URL(String(input));
     requests.push(wire);
@@ -35,7 +38,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
     const fields = new URLSearchParams(String(init?.body || ''));
     const headers = new Headers(init?.headers);
     if (url.origin === VPN && url.pathname === '/login') {
-      if (!['anchor', 'sso-recovery'].includes(handoff)) return new Response('Unavailable', { status: 503 });
+      if (!unified && !['anchor', 'sso-recovery'].includes(handoff)) return new Response('Unavailable', { status: 503 });
       return new Response(null, { status: 302, headers: { Location: OAUTH + '/start', 'set-cookie': 'vpn_only=mock; Secure; Path=/' } });
     }
     if (url.origin === OAUTH && url.pathname === '/start') {
@@ -44,7 +47,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
     }
     if (url.origin === ID && (url.pathname === '/gateway-sso' || url.pathname === XK_ID_FORM)) {
       if (handoff === 'anchor') return response(`<span id="sm2publicKey">${keys[1].publicKey}</span>`);
-      if (!['sso-recovery', 'direct-ticket-recovery'].includes(handoff)) {
+      if (!['sso-recovery', 'direct-ticket-recovery', 'unified-ticket'].includes(handoff)) {
         return response(`<span id="sm2publicKey">${keys[0].publicKey}</span>`);
       }
       assert.match(headers.get('cookie') || '', /direct_id_only=mock/);
@@ -55,11 +58,17 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
         + '<input type="hidden" name="i_rememberme" value="on"></form>');
     }
     if (url.origin === ID && url.pathname.endsWith('/auth/login/checkSingle')) {
-      assert.ok(['sso-recovery', 'direct-ticket-recovery'].includes(handoff));
+      assert.ok(['sso-recovery', 'direct-ticket-recovery', 'unified-ticket'].includes(handoff));
       assert.match(headers.get('cookie') || '', /direct_id_only=mock/);
       assert.equal(headers.get('origin'), ID);
       assert.ok(fields.get('fingerPrint'));
-      for (const field of ['i_pass', 'i_rememberme', 'fingerGenPrint']) assert.ok(!fields.has(field));
+      assert.ok(!fields.has('i_pass'));
+      if (trusted) {
+        assert.equal(fields.get('i_rememberme'), 'on');
+        assert.equal(fields.get('fingerGenPrint'), 'fixture-trust');
+      } else {
+        for (const field of ['i_rememberme', 'fingerGenPrint']) assert.ok(!fields.has(field));
+      }
       if (fields.get('purpose') === 'gateway') return Response.redirect(VPN + '/callback');
       assert.equal(fields.get('purpose'), 'selection');
       return Response.redirect(XK + '/welcome?ticket=fixture');
@@ -80,7 +89,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       assert.equal(fields.get('sm2pass'), encrypted);
       assert.equal(headers.get('origin'), wire.origin);
       assert.equal(fields.get('_csrf'), 'fixture-csrf');
-      assert.ok(!fields.has('singleLogin'));
+      assert.equal(fields.get('singleLogin'), trusted && !stage ? 'on' : null);
       assert.match(headers.get('referer') || '', /\/form$|\/selection-form$/);
       assert.equal(sm.sm2.doDecrypt(encrypted.slice(2), keys[stage].privateKey), secret);
       if (handoff === 'rejected-password') {
@@ -88,7 +97,19 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       }
       if (!stage) { stage++; return response('需要二次认证'); }
       verified = true;
+      if (handoff === 'unified-password') {
+        assert.equal(fields.get('fingerGenPrint'), 'fixture-trust');
+        assert.equal(fields.get('fingerGenPrint3'), 'fixture-trust');
+        return response(`登录成功 <a href="${XK}/welcome?ticket=fixture">继续选课</a>`);
+      }
       return response('需要二次认证');
+    }
+    if (url.origin === ID && url.pathname === '/b/doubleAuth/personal/saveFinger') {
+      assert.ok(trusted && codeAccepted && !wrappedId);
+      assert.equal(fields.get('radioVal'), '是');
+      assert.equal(fields.get('singleLogin'), 'on');
+      assert.equal(fields.get('fingerprint'), '1234567890abcdef1234567890abcdef');
+      return Response.json({ result: 'success', object: 'fixture-trust' });
     }
     if (url.origin === ID && url.pathname === '/b/doubleAuth/login') {
       assert.equal(headers.get('origin'), wire.origin);
@@ -103,6 +124,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       assert.equal(fields.get('action'), 'VERITY_TOTP_CODE');
       const type = wrappedId || ['self-return', 'invalid-self-return'].includes(handoff) ? 'self' : 'third';
       const redirectUrl = handoff === 'invalid-self-return' ? XK + '/unexpected-form' : '/after-otp';
+      codeAccepted = fields.get('vericode') === '123456';
       return fields.get('vericode') === '123456'
         ? Response.json({ result: 'success', object: { redirectUrl, type } })
         : Response.json({ result: 'failure' });
@@ -144,7 +166,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       selectionOpened++;
       if (handoff === 'direct-unavailable') return new Response('Unavailable', { status: 503 });
       if (handoff === 'recoverable' && selectionOpened > 1) return Response.redirect(XK + '/welcome');
-      if (handoff !== 'anchor') return Response.redirect(ID + '/selection-form');
+      if (handoff !== 'anchor' && !unified) return Response.redirect(ID + '/selection-form');
       assert.ok(wrappedXk);
       if (!headers.get('cookie')?.includes('app_init=mock')) {
         return response('<script>var __vpn_hostname_data="webvpn.tsinghua.edu.cn", __vpn_app_hostname_data="fixture";</script>');
@@ -307,6 +329,46 @@ test('explicit WebVPN login binds each encrypted challenge to its session', asyn
     assert.equal((await fetch(origin + planPath, { headers: { Cookie: activeCookie } })).status, 401);
   });
 });
+
+for (const handoff of ['unified-ticket', 'unified-password', 'unified-no-consent']) {
+  test(`unified login uses at most one verification with ${handoff}`, async () => {
+    await fixture(async (origin, requests) => {
+      let cookie = '';
+      async function post(path: string, body: object) {
+        const reply = await fetch(origin + path, {
+          method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
+        });
+        const next = reply.headers.get('set-cookie');
+        if (next) cookie = next.split(';', 1)[0];
+        return { status: reply.status, data: await reply.json() };
+      }
+      const trustDevice = handoff !== 'unified-no-consent';
+      assert.equal((await post('/api/login/start', { userId: 'fixture-user', route: 'webvpn', trustDevice: true })).status, 400);
+      const options = trustDevice ? { trustDevice, deviceId: '1234567890abcdef1234567890abcdef' } : {};
+      const first = await post('/api/login/start', { userId: 'fixture-user', route: 'unified', ...options });
+      assert.equal(first.data.unified, true);
+      const password = (challenge: { id: string; publicKey: string }) => post('/api/login', {
+        challengeId: challenge.id, ciphertext: '04' + sm.sm2.doEncrypt(secret, challenge.publicKey),
+      });
+      const waiting = await password(first.data.challenge);
+      assert.equal(waiting.data.step, 'verify');
+      const verified = await post('/api/2fa', { method: 'totp', code: '123456' });
+      const final = verified.data.step === 'password' ? await password(verified.data.challenge) : verified;
+      assert.equal(requests.filter(url => url.pathname.endsWith('/b/doubleAuth/login')).length, 2);
+      assert.equal(requests.filter(url => url.pathname.endsWith('/b/doubleAuth/personal/saveFinger')).length, trustDevice ? 1 : 0);
+      assert.doesNotMatch(JSON.stringify(final.data), /fixture-trust/);
+      if (trustDevice) {
+        assert.equal(final.status, 200, final.data.error);
+        assert.equal(final.data.step, 'ready');
+        assert.equal((await fetch(origin + '/app', { headers: { Cookie: cookie }, redirect: 'manual' })).status, 200);
+      } else {
+        assert.equal(final.status, 401);
+        assert.match(final.data.error, /仍要求教务独立认证/);
+        assert.equal((await fetch(origin + '/app', { headers: { Cookie: cookie }, redirect: 'manual' })).status, 303);
+      }
+    }, handoff);
+  });
+}
 
 test('an unavailable direct login does not start WebVPN without explicit selection', async () => {
   await fixture(async (origin, requests) => {

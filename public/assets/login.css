@@ -64,6 +64,10 @@ nx-site-notice { display: block; margin-bottom: 16px; }
 
 .field { margin-bottom: 14px; }
 .field label, legend { display: block; margin: 0 0 6px; font-weight: 550; font-size: 13px; }
+.trust-choice { margin-bottom: 14px; font-size: 13px; }
+.trust-choice label { display: flex; align-items: center; gap: 7px; }
+.trust-choice input { margin: 0; accent-color: var(--ink); }
+.trust-choice p { margin: 3px 0 0 20px; color: var(--muted); }
 fieldset { padding: 0; margin: 0 0 15px; min-width: 0; border: 0; }
 legend { padding: 0; }
 
