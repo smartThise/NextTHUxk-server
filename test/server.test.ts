@@ -101,12 +101,20 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
         return Response.json({ result: 'success', object });
       }
       assert.equal(fields.get('action'), 'VERITY_TOTP_CODE');
+      const type = wrappedId || ['self-return', 'invalid-self-return'].includes(handoff) ? 'self' : 'third';
+      const redirectUrl = handoff === 'invalid-self-return' ? XK + '/unexpected-form' : '/after-otp';
       return fields.get('vericode') === '123456'
-        ? Response.json({ result: 'success', object: { redirectUrl: '/after-otp' } })
+        ? Response.json({ result: 'success', object: { redirectUrl, type } })
         : Response.json({ result: 'failure' });
     }
     if (url.origin === ID && url.pathname === '/after-otp') {
-      if (['selection', 'expired', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'sso-recovery', 'direct-ticket-recovery'].includes(handoff)) return Response.redirect(XK + '/welcome');
+      const self = wrappedId || handoff === 'self-return';
+      assert.equal(init?.method || 'GET', self ? 'POST' : 'GET');
+      if (self) {
+        assert.equal(fields.size, 0);
+        assert.equal(headers.get('origin'), wire.origin);
+      }
+      if (['selection', 'self-return', 'expired', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'sso-recovery', 'direct-ticket-recovery'].includes(handoff)) return Response.redirect(XK + '/welcome');
       if (handoff === 'blank-landing') return Response.redirect(XK + '/welcome?ticket=fixture');
       if (handoff === 'indirect-ticket') {
         const service = encodeURIComponent(XK + '/welcome');
@@ -312,7 +320,7 @@ test('an unavailable direct login does not start WebVPN without explicit selecti
   }, 'direct-unavailable');
 });
 
-for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'sso-recovery', 'direct-ticket-recovery', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
+for (const handoff of ['selection', 'self-return', 'invalid-self-return', 'blank-landing', 'indirect-ticket', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'sso-recovery', 'direct-ticket-recovery', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
   test(`handles the ${handoff} authentication response`, async () => {
     await fixture(async (origin, requests) => {
       let cookie = '';
@@ -358,7 +366,7 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepag
         assert.equal(requests.filter(url => url.pathname.endsWith('/auth/login/checkSingle')).length, viaWebVPN ? 3 : 1);
         assert.ok(requests.some(url => url.pathname === (viaWebVPN ? XK_MOUNT : '') + '/welcome' && url.searchParams.get('ticket') === 'fixture'));
         if (!viaWebVPN) assert.ok(!requests.some(url => url.origin === VPN));
-      } else if (['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect'].includes(handoff)) {
+      } else if (['selection', 'self-return', 'blank-landing', 'indirect-ticket', 'homepage-redirect'].includes(handoff)) {
         assert.equal(response.status, 200);
         assert.equal(result.step, 'ready');
         assert.equal(result.semester, '2099-2100-1');
@@ -371,6 +379,10 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepag
         assert.equal(response.status, 502);
         assert.equal(result.reconnect, true);
         assert.match(result.error, /^验证码已通过/);
+        if (handoff === 'invalid-self-return') {
+          assert.match(result.error, /提交地址与当前会话不一致/);
+          assert.ok(!requests.some(url => url.pathname === '/unexpected-form'));
+        }
         if (handoff === 'expired' || handoff === 'recoverable') assert.match(result.error, /教务将已选课程请求重定向了/);
         const app = await fetch(origin + '/app', { headers: { Cookie: cookie }, redirect: 'manual' });
         assert.equal(app.status, 303);

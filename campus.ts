@@ -651,8 +651,21 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       }
       const referer = session.otpReferer || ID;
       const base = identityBase(new URL(referer)) || ID;
+      const target = identityURL(redirectUrl, base, referer);
+      const type = (result.object as { type?: unknown }).type;
+      if (type !== undefined && type !== 'third' && type !== 'self') {
+        throw new HttpError(502, '统一身份认证返回了未知的回跳方式。');
+      }
+      // The school submits an empty form for self-service returns and navigates
+      // for third-party returns. A GET does not complete a self-service return.
+      if (type === 'self' && identityBase(target) !== base) {
+        throw new HttpError(502, '统一身份认证的提交地址与当前会话不一致。');
+      }
       try {
-        await finishLogin(session, await follow(session, identityURL(redirectUrl, base, referer).href, referer), true);
+        const landing = type === 'self'
+          ? await post(session, target.href, {}, { Origin: target.origin, Referer: new URL(referer).origin + servletPath(new URL(referer)) })
+          : await follow(session, target.href, referer);
+        await finishLogin(session, landing.redirect ? await follow(session, landing.redirect, landing.url) : landing, true);
       } catch (error) {
         if (!(error instanceof HttpError) || error.retryAfter || session.stage !== 'selection' || session.base !== SELECTION) throw error;
         try { await recoverDirectSelection(session); }
