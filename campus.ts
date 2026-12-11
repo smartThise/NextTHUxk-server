@@ -44,7 +44,7 @@ export function newSession(userId: string) {
     stage: 'vpn' as 'vpn' | 'selection', step: 'locked' as Step, finger: randomUUID(),
     challenge: null as { id: string; publicKey: string } | null,
     authForm: null as AuthForm | null, otpReferer: '',
-    selectionRecovery: false,
+    selectionRecovery: false, directTicketRecoveryTried: false,
     methods: [] as Method[], base: SELECTION, semester: '', authBusy: false, lastCodeAt: 0,
     pending: 0, nextRequestAt: 0, blockedUntil: 0,
   };
@@ -53,7 +53,8 @@ export type Session = ReturnType<typeof newSession>;
 
 export function canReconnectSelection(session?: Session): boolean {
   if (!session || session.stage !== 'selection' || session.step !== 'locked') return false;
-  // Older deployments left the verified attempt in this state without a recovery flag.
+  // One upgrade attempt for sessions created before the direct ticket retry was available.
+  if (session.directTicketRecoveryTried === undefined && session.base === SELECTION && session.otpReferer) return true;
   return session.selectionRecovery ?? Boolean(session.otpReferer);
 }
 
@@ -462,10 +463,9 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     throw new HttpError(401, '清华暂未把现有身份会话接入 WebVPN。');
   }
 
-  async function resumeSelectionWithSso(session: Session, connectWebvpn: boolean) {
+  async function resumeSelectionWithSso(session: Session, base: string) {
     const previousBase = session.base;
-    if (connectWebvpn) await resumeWebvpn(session);
-    session.base = vpnSelection;
+    session.base = base;
     try {
       // Keep ID on its public host so the just-verified identity cookies stay in scope.
       const entry = await continueIdentitySession(session, await follow(session, SELECTION_ID_FORM));
@@ -477,6 +477,28 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       await completeSelection(session, entry, html, callback);
     } finally {
       if (session.step !== 'ready') session.base = previousBase;
+    }
+  }
+  async function recoverDirectSelection(session: Session) {
+    let directFailure: HttpError | undefined;
+    if (!session.directTicketRecoveryTried) {
+      session.directTicketRecoveryTried = true;
+      try {
+        await resumeSelectionWithSso(session, SELECTION);
+        return;
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.retryAfter) throw error;
+        directFailure = error;
+      }
+    }
+    try {
+      await resumeWebvpn(session);
+      await resumeSelectionWithSso(session, vpnSelection);
+    } catch (error) {
+      if (directFailure && error instanceof HttpError && !error.retryAfter) {
+        throw new HttpError(error.status, `${directFailure.message} ${error.message}`);
+      }
+      throw error;
     }
   }
   async function enterSelection(session: Session, base: string) {
@@ -493,7 +515,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     let page = html;
     let base = selectionBase(campusURL(reply.url)) ?? session.base;
     const visited = new Set([reply.url]);
-    for (let n = 0; n < 3 && target && !visited.has(target.href); n++) {
+    for (let n = 0; n < 3 && target && !selectionHome(page) && !visited.has(target.href); n++) {
       visited.add(target.href);
       landing = await follow(session, target.href, landing.url);
       page = text(landing);
@@ -516,7 +538,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       }
       if (session.base === SELECTION) {
         try {
-          await resumeSelectionWithSso(session, true);
+          await recoverDirectSelection(session);
           return;
         } catch (error) {
           if (!(error instanceof HttpError) || error.retryAfter) throw error;
@@ -524,7 +546,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
         }
       }
       try {
-        const landing = await follow(session, session.base + '/xklogin.do');
+        const landing = await continueIdentitySession(session, await follow(session, session.base + '/xklogin.do'));
         const html = text(landing);
         const callback = callbackTarget(session, landing, html, identitySuccess(html));
         await completeSelection(session, landing, html, callback);
@@ -579,7 +601,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       if (await acceptSelection(session, landing, text(landing))) return;
     } else if (!atVpnPortal) throw new HttpError(502, '身份认证未返回可用的 WebVPN 回跳地址。');
     try {
-      await resumeSelectionWithSso(session, false);
+      await resumeSelectionWithSso(session, vpnSelection);
       return;
     } catch (error) {
       if (!(error instanceof HttpError) || error.retryAfter) throw error;
@@ -633,7 +655,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
         await finishLogin(session, await follow(session, identityURL(redirectUrl, base, referer).href, referer), true);
       } catch (error) {
         if (!(error instanceof HttpError) || error.retryAfter || session.stage !== 'selection' || session.base !== SELECTION) throw error;
-        try { await resumeSelectionWithSso(session, true); }
+        try { await recoverDirectSelection(session); }
         catch (ssoError) {
           if (!(ssoError instanceof HttpError) || ssoError.retryAfter) throw ssoError;
           throw new HttpError(error.status, `${error.message} ${ssoError.message}`);
