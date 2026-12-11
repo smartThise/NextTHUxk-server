@@ -78,6 +78,9 @@
         const source = nx.state.$('nextthuxk-check-update');
         source.textContent = '版本和源码';
         source.onclick = () => window.open('/source', '_blank', 'noopener');
+        const notice = document.createElement('nx-site-notice');
+        notice.setAttribute('compact', '');
+        nx.state.$('nextthuxk-dashboard').querySelector('.nx-header').after(notice);
         // The server has already established the semester. Hitting xklogin again can reopen SSO.
         nx.detectLatestSemester = async () => nx.isValidSemester(session.semester) ? session.semester : nx.semesterFromDate();
         const read = nx._readResponse;
