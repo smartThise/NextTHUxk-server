@@ -149,7 +149,7 @@
   async function run(button, loading, progress, action, onError) {
     if (busy) return;
     const label = button.textContent;
-    const controls = new Set([button, signInButton, webvpnButton, sendCode, byId('verify'), restartButton, backMethods]);
+    const controls = new Set([button, signInButton, webvpnButton, sendCode, byId('verify'), restartButton, backMethods].filter(Boolean));
     busy = true;
     for (const control of controls) control.disabled = true;
     button.textContent = loading;
@@ -181,10 +181,12 @@
     password = passwordInput.value;
     passwordInput.value = '';
     setPasswordVisible(false);
-    const viaWebVPN = event.submitter === webvpnButton;
+    const viaWebVPN = webvpnButton && event.submitter === webvpnButton;
     const button = viaWebVPN ? webvpnButton : signInButton;
     void run(button, '登录中…', viaWebVPN ? '正在连接 WebVPN…' : '正在连接教务认证…', async () => {
-      await advance(await post('/api/login/start', { userId: byId('account').value.trim(), route: viaWebVPN ? 'webvpn' : 'direct' }));
+      const data = { userId: byId('account').value.trim() };
+      if (viaWebVPN) data.route = 'webvpn';
+      await advance(await post('/api/login/start', data));
     }, error => restart(error.message));
   };
 
