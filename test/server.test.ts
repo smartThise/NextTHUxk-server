@@ -79,9 +79,18 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
     }
     if (url.origin === ID && url.pathname === '/after-otp') {
       if (handoff === 'selection' || handoff === 'expired') return Response.redirect(XK + '/welcome');
+      if (handoff === 'blank-landing') return Response.redirect(XK + '/welcome?ticket=fixture');
+      if (handoff === 'indirect-ticket') {
+        const service = encodeURIComponent(XK + '/welcome');
+        return response(`<p>登录成功</p><a href="${OAUTH}/exchange?ticket=fixture&amp;service=${service}">继续</a>`);
+      }
       if (handoff === 'incomplete') return response('<p>电子身份服务系统</p>');
       if (verified) return response(`登录成功 <a href="${OAUTH}/unrelated">其他服务</a> <a href="${XK}/welcome">继续选课</a>`);
       return response(`登录成功 <a href="${VPN}/callback">继续</a>`);
+    }
+    if (url.origin === OAUTH && url.pathname === '/exchange' && handoff === 'indirect-ticket') {
+      assert.doesNotMatch(headers.get('cookie') || '', /id_only=/);
+      return response(`<meta http-equiv="refresh" content="0;url=${XK}/welcome?ticket=fixture">`);
     }
     if (url.origin === VPN && url.pathname === '/callback') {
       assert.match(headers.get('cookie') || '', /vpn_only=mock/);
@@ -92,7 +101,10 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       if (!vpnStarted) return new Response('Unavailable', { status: 503 });
       return keyPage(1);
     }
-    if (url.origin === XK && url.pathname === '/welcome') return response(landing, { 'set-cookie': 'school_only=mock; Secure; Path=/' });
+    if (url.origin === XK && url.pathname === '/welcome') {
+      const page = handoff === 'blank-landing' || handoff === 'indirect-ticket' ? '<title>选课系统</title>' : landing;
+      return response(page, { 'set-cookie': 'school_only=mock; Secure; Path=/' });
+    }
     if (url.origin === XK && url.pathname === '/xkBks.vxkBksXkbBs.do') {
       assert.match(headers.get('cookie') || '', /school_only=mock/);
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=|nx_session=/);
@@ -222,7 +234,7 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
   });
 });
 
-for (const handoff of ['selection', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
+for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
   test(`handles the ${handoff} authentication response`, async () => {
     await fixture(async (origin, requests) => {
       let cookie = '';
@@ -257,13 +269,14 @@ for (const handoff of ['selection', 'incomplete', 'expired', 'rejected-password'
       assert.equal(verify.service, 'selection');
       const response = await post('/api/2fa', { method: 'totp', code: '123456' });
       const result = await response.json();
-      if (handoff === 'selection') {
+      if (['selection', 'blank-landing', 'indirect-ticket'].includes(handoff)) {
         assert.equal(response.status, 200);
         assert.equal(result.step, 'ready');
         assert.equal(result.semester, '2099-2100-1');
         assert.equal(requests.filter(url => url.pathname === '/welcome').length, 1);
         assert.equal(requests.filter(url => url.pathname === '/xklogin.do').length, 1);
-        assert.ok(!requests.some(url => url.origin === VPN || url.origin === OAUTH));
+        assert.ok(!requests.some(url => url.origin === VPN));
+        assert.equal(requests.filter(url => url.origin === OAUTH).length, handoff === 'indirect-ticket' ? 1 : 0);
       } else {
         assert.equal(response.status, 502);
         assert.equal(result.restart, true);
