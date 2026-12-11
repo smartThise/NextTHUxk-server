@@ -29,6 +29,7 @@ async function codeUnder(dir) {
 }
 const files = [
   'README.md', 'LICENSE', 'package.json', 'package-lock.json', 'server.ts', 'campus.ts', 'Dockerfile', '.dockerignore', '.gitignore',
+  'worker.ts', 'wrangler.jsonc', 'render.yaml',
   'public/login.html', 'public/app.html', 'public/source.html',
   ...await codeUnder('scripts'), ...await codeUnder('test'),
   ...await codeUnder('public/assets'), ...await codeUnder('public/workbench'),

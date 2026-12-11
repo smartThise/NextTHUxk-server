@@ -5,11 +5,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createCampus, HttpError, newSession, SESSION_WINDOW, type Session } from './campus.ts';
 
-const PUBLIC = fileURLToPath(new URL('./public/', import.meta.url));
-const SCOPE_SECRET = process.env.STORAGE_SCOPE_KEY;
 // This value only selects a browser storage namespace. The session cookie authorizes HTTP requests.
-function storageScope(userId: string) {
-  const hash = SCOPE_SECRET ? createHmac('sha256', SCOPE_SECRET) : createHash('sha256');
+function storageScope(userId: string, secret?: string) {
+  const hash = secret ? createHmac('sha256', secret) : createHash('sha256');
   return hash.update('nextthuxk-browser-storage-v1\0').update(userId.toLowerCase()).digest('hex');
 }
 const MIME: Record<string, string> = {
@@ -17,6 +15,7 @@ const MIME: Record<string, string> = {
   '.png': 'image/png', '.json': 'application/json; charset=utf-8', '.tgz': 'application/gzip',
 };
 const COOKIE = 'nx_session';
+const DEPLOYED_ORIGIN = process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL;
 const AUTH_ROUTES = new Set(['/api/login/start', '/api/login', '/api/2fa/send', '/api/2fa', '/api/logout']);
 const ENTRIES = new Map<string, { get: string[]; post?: string[] }>([
   ['/xklogin.do', { get: ['', '1'] }],
@@ -56,21 +55,42 @@ async function readJson(req: http.IncomingMessage): Promise<Record<string, unkno
     return value;
   } catch { throw new HttpError(400, '请求格式不正确。'); }
 }
-async function sendFile(res: http.ServerResponse, filename: string, type: string, head = false) {
-  let content;
-  try {
-    if (!(await stat(filename)).isFile()) throw new Error();
-    content = await readFile(filename);
-  } catch { throw new HttpError(404, '文件不存在。'); }
-  res.writeHead(200, { 'Content-Type': type, 'Content-Length': content.byteLength });
-  res.end(head ? undefined : content);
+async function readLocalAsset(filename: string) {
+  const file = path.join(fileURLToPath(new URL('./public/', import.meta.url)), filename);
+  if (!(await stat(file)).isFile()) throw new Error('Asset is not a file.');
+  return readFile(file);
 }
 
-export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_ORIGIN }: {
-  fetchUpstream?: typeof fetch; publicOrigin?: string;
+export type SessionStore = {
+  sessions: Map<string, Session>;
+  save(session: Session): void;
+  delete(id: string): void;
+};
+
+export function createServer({
+  fetchUpstream, publicOrigin = DEPLOYED_ORIGIN, scopeSecret = process.env.STORAGE_SCOPE_KEY,
+  readAsset = readLocalAsset, store,
+}: {
+  fetchUpstream?: typeof fetch; publicOrigin?: string; scopeSecret?: string;
+  readAsset?: (filename: string) => Promise<Uint8Array>; store?: SessionStore;
 } = {}) {
   const campus = createCampus(fetchUpstream);
-  const sessions = new Map<string, Session>();
+  const sessions = store?.sessions ?? new Map<string, Session>();
+  function removeSession(id: string) {
+    store?.delete(id);
+    sessions.delete(id);
+  }
+  function saveSession(session: Session) {
+    store?.save(session);
+    sessions.set(session.id, session);
+  }
+  async function sendFile(res: http.ServerResponse, filename: string, type: string, head = false) {
+    let content;
+    try { content = await readAsset(filename); }
+    catch { throw new HttpError(404, '文件不存在。'); }
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': content.byteLength });
+    res.end(head ? undefined : content);
+  }
   const canonicalOrigin = publicOrigin ? new URL(publicOrigin).origin : null;
   if (canonicalOrigin && !canonicalOrigin.startsWith('https://')) throw new Error('PUBLIC_ORIGIN must use HTTPS.');
   const secure = Boolean(canonicalOrigin);
@@ -80,7 +100,7 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
   function current(req: http.IncomingMessage) {
     const id = /(?:^|;\s*)nx_session=([0-9a-f-]{36})(?=;|$)/.exec(req.headers.cookie || '')?.[1];
     const session = id ? sessions.get(id) : undefined;
-    if (session && session.expires <= Date.now()) { sessions.delete(session.id); return; }
+    if (session && session.expires <= Date.now()) { removeSession(session.id); return; }
     return session;
   }
   function sameOrigin(req: http.IncomingMessage) {
@@ -92,7 +112,8 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
     step: session?.step ?? 'idle',
     challenge: session?.challenge ?? null,
     methods: session?.methods ?? [],
-    ...(session?.step === 'ready' ? { storageScope: storageScope(session.userId) } : {}),
+    ...(session?.step === 'password' || session?.step === 'verify' ? { service: session.stage } : {}),
+    ...(session?.step === 'ready' ? { storageScope: storageScope(session.userId, scopeSecret), semester: session.semester || null } : {}),
   });
 
   const server = http.createServer(async (req, res) => {
@@ -102,10 +123,11 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
     if (secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    let pathname = '';
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       const method = req.method || 'GET';
-      const pathname = url.pathname;
+      pathname = url.pathname;
       if (pathname !== '/app') {
         res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
       }
@@ -118,10 +140,10 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
         if (publicFile || artifact) {
           const type = MIME[path.extname(pathname)];
           if (!type) throw new HttpError(404, '文件不存在。');
-          return await sendFile(res, path.join(PUBLIC, pathname), type, method === 'HEAD');
+          return await sendFile(res, pathname.slice(1), type, method === 'HEAD');
         }
         if (pathname === '/source' || pathname === '/source/') {
-          return await sendFile(res, path.join(PUBLIC, 'source.html'), 'text/html; charset=utf-8', method === 'HEAD');
+          return await sendFile(res, 'source.html', 'text/html; charset=utf-8', method === 'HEAD');
         }
       }
       let session = current(req);
@@ -130,14 +152,14 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
         if ((pathname === '/app') !== ready) {
           res.writeHead(303, { Location: ready ? '/app' : '/login' }); res.end(); return;
         }
-        return await sendFile(res, path.join(PUBLIC, pathname === '/app' ? 'app.html' : 'login.html'), 'text/html; charset=utf-8');
+        return await sendFile(res, pathname === '/app' ? 'app.html' : 'login.html', 'text/html; charset=utf-8');
       }
       if (pathname === '/api/status' && method === 'GET') { json(res, 200, authState(session)); return; }
       if (AUTH_ROUTES.has(pathname)) {
         if (method !== 'POST') throw new HttpError(405, '请求方法不正确。');
         sameOrigin(req);
         if (pathname === '/api/logout') {
-          if (session) sessions.delete(session.id);
+          if (session) removeSession(session.id);
           setCookie(res, '', 0); json(res, 200, { step: 'idle' }); return;
         }
         const body = await readJson(req);
@@ -146,17 +168,19 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
             throw new HttpError(400, '请输入有效的学号或账号。');
           }
           if (session?.authBusy) throw new HttpError(409, '上一条登录请求仍在处理。');
-          if (session) sessions.delete(session.id);
+          if (session) removeSession(session.id);
           const now = Date.now();
-          for (const [id, item] of sessions) if (item.expires <= now) sessions.delete(id);
+          for (const [id, item] of sessions) if (item.expires <= now) removeSession(id);
           if (sessions.size >= 512) throw new HttpError(503, '会话已满，请稍后再试。', '30');
           const next = newSession(body.userId);
           await campus.start(next);
-          sessions.set(next.id, next);
+          saveSession(next);
           setCookie(res, next.id, SESSION_WINDOW / 1000);
           json(res, 200, authState(next)); return;
         }
-        if (!session) throw new HttpError(401, '登录会话已过期，请重新开始。');
+        if (!session) {
+          json(res, 401, { error: '登录会话已过期，请重新开始。', restart: true }); return;
+        }
         if (session.authBusy) throw new HttpError(409, '上一条登录请求仍在处理。');
         session.authBusy = true;
         try {
@@ -171,8 +195,11 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
             if (typeof body.code !== 'string' || !/^\d{4,12}$/.test(body.code)) throw new HttpError(400, '验证码格式不正确。');
             await campus.verifyCode(session, body.method, body.code);
           }
-          json(res, 200, authState(session)); return;
-        } finally { session.authBusy = false; }
+        } finally {
+          session.authBusy = false;
+          if (sessions.get(session.id) === session) saveSession(session);
+        }
+        json(res, 200, authState(session)); return;
       }
       if (pathname.startsWith('/campus/')) {
         if (session?.step !== 'ready') throw new HttpError(401, '选课会话已过期，请重新登录。');
@@ -188,17 +215,22 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
         if (!permitted?.includes(operation) || params.getAll('m').length > 1 || (body !== undefined && url.searchParams.has('m'))) {
           throw new HttpError(403, '不支持该教务操作。');
         }
-        let reply = await campus.request(session, session.base + route + url.search, {
-          method, ...(body === undefined ? {} : { body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }),
-        });
-        // Entry links sometimes redirect within the same authenticated WebVPN mount.
-        if (method === 'GET' && (route === '/' || route === '/xklogin.do')) {
-          for (let n = 0; n < 5 && reply.redirect?.startsWith(session.base + '/'); n++) {
-            reply = await campus.request(session, reply.redirect);
+        let reply;
+        try {
+          reply = await campus.selectionRequest(session, session.base, route + url.search, {
+            method, ...(body === undefined ? {} : { body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }),
+          });
+          // Entry links sometimes redirect within the same authenticated WebVPN mount.
+          if (method === 'GET' && (route === '/' || route === '/xklogin.do')) {
+            for (let n = 0; n < 5 && reply.redirect?.startsWith(session.base + '/'); n++) {
+              reply = await campus.request(session, reply.redirect);
+            }
           }
+        } finally {
+          if (store && sessions.get(session.id) === session) store.save(session);
         }
         // Campus HTML is parsed as data. A school redirect never becomes a browser redirect here.
-        if (reply.redirect) throw new HttpError(401, '校园服务返回了认证跳转，请重新登录。');
+        if (reply.redirect || reply.status === 401) throw new HttpError(401, '教务会话失效，请重新登录选课系统。');
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; frame-ancestors 'none'");
         res.setHeader('Content-Disposition', 'attachment');
         const type = /^(?:text\/(?:html|plain)|application\/json)(?:;|$)/i.test(reply.contentType) ? reply.contentType : 'application/octet-stream';
@@ -207,11 +239,12 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
       throw new HttpError(404, '页面不存在。');
     } catch (err: unknown) {
       if (res.headersSent) { res.end(); return; }
+      const restart = AUTH_ROUTES.has(pathname) && current(req)?.step === 'locked';
       if (err instanceof HttpError) {
         if (err.retryAfter) res.setHeader('Retry-After', err.retryAfter);
-        json(res, err.status, { error: err.message }); return;
+        json(res, err.status, { error: err.message, ...(restart ? { restart: true } : {}) }); return;
       }
-      json(res, 502, { error: '暂时无法连接校园服务，请稍后再试。' });
+      json(res, 502, { error: '暂时无法连接校园服务，请稍后再试。', ...(restart ? { restart: true } : {}) });
     }
   });
   return server;
@@ -220,7 +253,7 @@ export function createServer({ fetchUpstream, publicOrigin = process.env.PUBLIC_
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.PORT || 3456);
   const host = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
-  if (host !== '127.0.0.1' && host !== 'localhost' && !process.env.PUBLIC_ORIGIN) {
+  if (host !== '127.0.0.1' && host !== 'localhost' && !DEPLOYED_ORIGIN) {
     throw new Error('Set PUBLIC_ORIGIN to the HTTPS deployment URL before opening the service to the network.');
   }
   createServer().listen(port, host, () => console.log(`NextTHUxk Server listening on ${host}:${port}`));

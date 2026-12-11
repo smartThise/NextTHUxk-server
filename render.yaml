@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: nextthuxk-server
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev --ignore-scripts
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: STORAGE_SCOPE_KEY
+        generateValue: true

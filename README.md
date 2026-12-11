@@ -19,9 +19,19 @@ npm start
 
 每次启动生成可下载的源码包和逐文件校验清单。归档只包含构建需要的代码、静态资源、测试与依赖锁文件。对部署方的额外信任可以通过对照公开提交、自行构建和核验部署记录来降低。
 
-浏览器用校园认证返回的公钥加密密码，Server 接收密文并在内存中维护分离的校园会话。浏览器的 Cookie 保存随机会话标识。登录中的会话最多保留 10 分钟，已完成的会话最多保留 8 小时。进程重启后需要重新登录。认证与教务的请求目标受固定白名单限制，验证码由用户主动提交。
+浏览器用校园认证返回的公钥加密密码，Server 接收密文，密码明文留在浏览器的登录流程中。浏览器的 Cookie 仅保存随机会话标识。登录中的会话有效期为 10 分钟，已完成的会话有效期为 8 小时。认证与教务的请求目标受固定白名单限制，验证码由用户主动提交。
 
 ## 0 元托管
+
+### Cloudflare Workers 主站
+
+先运行 `npm ci` 和 `npm run build`。配置在 `wrangler.jsonc`，使用 Workers 免费档和 SQLite Durable Objects。将 32 字节随机值做 Base64 编码，保存为 Worker secret `CAMPUS_STATE_KEY`，将 `PUBLIC_ORIGIN` 设为站点的 HTTPS 地址，然后部署 Worker。会话存储使用 AES-GCM 加密，实例重启后可以恢复未过期的会话。超过有效期的会话会在后台清除。
+
+### Render 备用站
+
+`render.yaml` 声明 Free Web Service，默认使用 Render 给出的 HTTPS 地址。Node 进程休眠或重启后需要重新登录。可以用 `PUBLIC_ORIGIN` 覆盖地址，用 `STORAGE_SCOPE_KEY` 保持浏览器中暂存和草稿的账号分区稳定。备用站使用独立会话。
+
+### 其他 Node.js 托管
 
 现有版本可以在支持 Node.js 22.18 以上的免费托管上运行。使用单实例，设置 `PUBLIC_ORIGIN` 为实际访问的 HTTPS 网址，并在平台支持时把 `/health` 设为存活检查。可通过环境变量设置并保留 `STORAGE_SCOPE_KEY`，便于同一部署继续读取浏览器中的暂存和草稿。如果部署环境没有 `.git`，`SOURCE_REVISION` 可以标记部署提交。
 

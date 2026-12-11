@@ -6,3 +6,5 @@ public/source/
 public/assets/sm2.js
 public/assets/sm2-license.txt
 .env*
+.dev.vars*
+.wrangler/

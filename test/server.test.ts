@@ -16,10 +16,11 @@ const response = (body: string, headers: Record<string, string> = {}) => new Res
 const keyPage = (stage: number) => response(`<span id="sm2publicKey">${keys[stage].publicKey}</span>`);
 const landing = '<a href="?p_xnxq=2099-2100-1">本科生选课</a>';
 
-async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>) {
+async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, handoff = 'anchor') {
   const requests: URL[] = [];
   let stage = 0;
   let verified = false;
+  let vpnStarted = false;
   let pause = false;
   const fetchUpstream: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -27,13 +28,14 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>) {
     const fields = new URLSearchParams(String(init?.body || ''));
     const headers = new Headers(init?.headers);
     if (url.origin === VPN && url.pathname === '/login') {
+      vpnStarted = true;
       return new Response(null, { status: 302, headers: { Location: OAUTH + '/start', 'set-cookie': 'vpn_only=mock; Secure; Path=/' } });
     }
     if (url.origin === OAUTH && url.pathname === '/start') {
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       return new Response(null, { status: 302, headers: { Location: ID + '/form' } });
     }
-    if (url.origin === ID && url.pathname === '/form') return keyPage(0);
+    if (url.origin === ID && ['/form', '/selection-form'].includes(url.pathname)) return keyPage(0);
     if (url.origin === ID && url.pathname.endsWith('/auth/login/check')) {
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       assert.equal(fields.get('i_user'), 'fixture-user');
@@ -42,7 +44,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>) {
       assert.equal(sm.sm2.doDecrypt(encrypted.slice(2), keys[stage].privateKey), secret);
       if (!stage) { stage++; return response('需要二次认证'); }
       verified = true;
-      return response(`登录成功 <a href="${XK}/welcome">继续</a>`);
+      return response('需要二次认证');
     }
     if (url.origin === ID && url.pathname === '/b/doubleAuth/login') {
       if (fields.get('action') === 'FIND_APPROACHES') return Response.json({ result: 'success', object: { hasTotp: true } });
@@ -51,16 +53,30 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>) {
         ? Response.json({ result: 'success', object: { redirectUrl: '/after-otp' } })
         : Response.json({ result: 'failure' });
     }
-    if (url.origin === ID && url.pathname === '/after-otp') return response(`登录成功 <a href="${VPN}/callback">继续</a>`);
+    if (url.origin === ID && url.pathname === '/after-otp') {
+      if (handoff === 'selection' || handoff === 'expired') return Response.redirect(XK + '/welcome');
+      if (handoff === 'incomplete') return response('<p>电子身份服务系统</p>');
+      if (verified) return response(`登录成功 <a href="${OAUTH}/unrelated">其他服务</a> <a href="${XK}/welcome">继续选课</a>`);
+      return response(`登录成功 <a href="${VPN}/callback">继续</a>`);
+    }
     if (url.origin === VPN && url.pathname === '/callback') {
       assert.match(headers.get('cookie') || '', /vpn_only=mock/);
       return response('WebVPN fixture');
     }
-    if (url.origin === XK && url.pathname === '/xklogin.do') return verified ? response(landing) : keyPage(1);
+    if (url.origin === XK && url.pathname === '/xklogin.do') {
+      if (handoff !== 'anchor') return Response.redirect(ID + '/selection-form');
+      if (!vpnStarted) return new Response('Unavailable', { status: 503 });
+      return keyPage(1);
+    }
     if (url.origin === XK && url.pathname === '/welcome') return response(landing, { 'set-cookie': 'school_only=mock; Secure; Path=/' });
     if (url.origin === XK && url.pathname === '/xkBks.vxkBksXkbBs.do') {
       assert.match(headers.get('cookie') || '', /school_only=mock/);
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=|nx_session=/);
+      assert.equal(headers.get('referer'), XK + url.pathname);
+      if (url.searchParams.get('m') === 'main') {
+        return handoff === 'expired' ? Response.redirect(XK + '/') : response(landing);
+      }
+      if (url.searchParams.get('m') === 'xkqkSearch') return response('<table><tr><td>已选课程</td></tr></table>');
       assert.equal(fields.get('m'), 'changeZY');
       return response('<script>showMsg("该修改志愿成功")</script><p>学分上限</p>');
     }
@@ -69,6 +85,11 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>) {
       if (url.searchParams.get('p_kcm') === 'pause') {
         pause = true;
         return new Response('too many requests', { status: 429, headers: { 'retry-after': '9' } });
+      }
+      if (!url.searchParams.has('canonical')) {
+        const canonical = new URL(url);
+        canonical.searchParams.set('canonical', '1');
+        return Response.redirect(canonical);
       }
       return response('<table><tr><td>fixture-course</td></tr></table>');
     }
@@ -130,14 +151,18 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     const encrypted = (key: string) => '04' + sm.sm2.doEncrypt(secret, key);
     assert.equal((await post('/api/login', { challengeId: first.challenge.id, password: secret })).status, 400);
     const otp = await post('/api/login', { challengeId: first.challenge.id, ciphertext: encrypted(first.challenge.publicKey) }).then(r => r.json());
-    assert.deepEqual(otp, { step: 'verify', challenge: null, methods: ['totp'] });
+    assert.deepEqual(otp, { step: 'verify', challenge: null, methods: ['totp'], service: 'vpn' });
     assert.equal((await post('/api/2fa', { method: 'totp', code: '654321' })).status, 401);
     const second = await post('/api/2fa', { method: 'totp', code: '123456' }).then(r => r.json());
     assert.equal(second.step, 'password');
+    assert.equal(second.service, 'selection');
     assert.equal(second.challenge.publicKey, keys[1].publicKey);
     assert.equal((await post('/api/login', { challengeId: first.challenge.id, ciphertext: encrypted(second.challenge.publicKey) })).status, 409);
-    const ready = await post('/api/login', { challengeId: second.challenge.id, ciphertext: encrypted(second.challenge.publicKey) }).then(r => r.json());
+    const selectionOtp = await post('/api/login', { challengeId: second.challenge.id, ciphertext: encrypted(second.challenge.publicKey) }).then(r => r.json());
+    assert.deepEqual(selectionOtp, { step: 'verify', challenge: null, methods: ['totp'], service: 'selection' });
+    const ready = await post('/api/2fa', { method: 'totp', code: '123456' }).then(r => r.json());
     assert.equal(ready.step, 'ready');
+    assert.equal(ready.semester, '2099-2100-1');
     assert.match(ready.storageScope, /^[0-9a-f]{64}$/);
     assert.doesNotMatch(JSON.stringify(ready), /school_only|fixture-user|anonymous-fixture/);
 
@@ -157,7 +182,7 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     const write = await sendChange(origin);
     assert.equal(write.status, 200);
     assert.match(await write.text(), /修改志愿成功/);
-    assert.equal(requests.filter(url => url.pathname === '/xkBks.vxkBksXkbBs.do').length, 1);
+    assert.equal(requests.filter(url => url.pathname === '/xkBks.vxkBksXkbBs.do' && !url.searchParams.has('m')).length, 1);
     assert.equal((await fetch(origin + '/campus/anything.do?m=kkxxSearch', { headers: { Cookie: cookie } })).status, 404);
     assert.equal((await fetch(origin + planPath + '&m=changeZY', { headers: { Cookie: cookie } })).status, 403);
     assert.equal((await fetch(origin + '/api/init', { headers: { Cookie: cookie } })).status, 404);
@@ -172,3 +197,44 @@ test('fresh login and 2FA bind two encrypted challenges to an isolated session',
     assert.equal((await fetch(origin + planPath, { headers: { Cookie: activeCookie } })).status, 401);
   });
 });
+
+for (const handoff of ['selection', 'incomplete', 'expired']) {
+  test(`accepted 2FA handles the ${handoff} handoff`, async () => {
+    await fixture(async (origin, requests) => {
+      let cookie = '';
+      const post = async (path: string, body: object) => {
+        const response = await fetch(origin + path, {
+          method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
+        });
+        const next = response.headers.get('set-cookie');
+        if (next) cookie = next.split(';', 1)[0];
+        return response;
+      };
+      const start = await post('/api/login/start', { userId: 'fixture-user' }).then(response => response.json());
+      assert.equal(start.service, 'selection');
+      const verify = await post('/api/login', {
+        challengeId: start.challenge.id,
+        ciphertext: '04' + sm.sm2.doEncrypt(secret, start.challenge.publicKey),
+      }).then(response => response.json());
+      assert.equal(verify.step, 'verify');
+      assert.equal(verify.service, 'selection');
+      const response = await post('/api/2fa', { method: 'totp', code: '123456' });
+      const result = await response.json();
+      if (handoff === 'selection') {
+        assert.equal(response.status, 200);
+        assert.equal(result.step, 'ready');
+        assert.equal(result.semester, '2099-2100-1');
+        assert.equal(requests.filter(url => url.pathname === '/welcome').length, 1);
+        assert.equal(requests.filter(url => url.pathname === '/xklogin.do').length, 1);
+        assert.ok(!requests.some(url => url.origin === VPN || url.origin === OAUTH));
+      } else {
+        assert.equal(response.status, 502);
+        assert.equal(result.restart, true);
+        assert.match(result.error, /^验证码已通过/);
+        if (handoff === 'expired') assert.match(result.error, /选课主页仍要求登录/);
+        const app = await fetch(origin + '/app', { headers: { Cookie: cookie }, redirect: 'manual' });
+        assert.equal(app.status, 303);
+      }
+    }, handoff);
+  });
+}

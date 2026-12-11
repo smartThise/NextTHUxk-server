@@ -1,5 +1,14 @@
 (() => {
   const status = document.getElementById('workbench-status');
+  const retryLogin = document.getElementById('workbench-login');
+  async function logout() {
+    const response = await fetch('/api/logout', { method: 'POST' });
+    if (response.ok) location.replace('/login');
+    else throw new Error('退出登录失败');
+  }
+  retryLogin.onclick = () => {
+    logout().catch(() => { status.textContent = '暂时无法重启登录，请刷新后再试。'; });
+  };
   const loadScript = file => new Promise((resolve, reject) => {
     const script = document.createElement('script');
     script.src = '/workbench/' + file;
@@ -65,14 +74,32 @@
         nx.state.$('nx-build-tag').textContent = nx.BUILD;
         const exit = nx.state.$('nextthuxk-exit');
         exit.textContent = '退出登录';
-        exit.onclick = async () => {
-          const response = await fetch('/api/logout', { method: 'POST' });
-          if (response.ok) location.replace('/login');
-        };
+        exit.onclick = () => logout().catch(() => nx.showXkResult({ ok: false, msg: '退出登录失败，请重试。' }));
         const source = nx.state.$('nextthuxk-check-update');
         source.textContent = '版本和源码';
         source.onclick = () => window.open('/source', '_blank', 'noopener');
-        await nx.launch();
+        // The server has already established the semester. Hitting xklogin again can reopen SSO.
+        nx.detectLatestSemester = async () => nx.isValidSemester(session.semester) ? session.semester : nx.semesterFromDate();
+        const read = nx._readResponse;
+        nx._readResponse = async (url, options) => {
+          const result = await read(url, options);
+          const target = new URL(url, location.href);
+          if (retryLogin.hidden && result.resp.status === 401 && target.origin === location.origin && target.pathname.startsWith('/campus/')) {
+            nx.state.host.style.display = 'none';
+            status.parentElement.hidden = false;
+            status.textContent = '教务会话失效，请重新登录选课系统。';
+            retryLogin.hidden = false;
+          }
+          return result;
+        };
+        status.parentElement.hidden = true;
+        try { await nx.launch(); }
+        catch {
+          if (!retryLogin.hidden) return;
+          nx.state.host.style.display = 'none';
+          status.parentElement.hidden = false;
+          status.textContent = '工作台加载失败，请刷新此页。';
+        }
       },
     };
     for (const file of origin.assets.filter(file => file.endsWith('.js'))) await loadScript(file);
