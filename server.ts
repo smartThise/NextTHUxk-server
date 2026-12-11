@@ -132,7 +132,8 @@ export function createServer({
         res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
       }
       if (pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
-        res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end(method === 'HEAD' ? undefined : 'OK'); return;
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'X-NextTHUxk-Auth': 'session-continue' });
+        res.end(method === 'HEAD' ? undefined : 'OK'); return;
       }
       if (method === 'GET' || method === 'HEAD') {
         const publicFile = /^\/(?:assets|workbench)\/[a-z0-9/_.-]+$/i.test(pathname) && !pathname.split('/').some(part => part.startsWith('.'));

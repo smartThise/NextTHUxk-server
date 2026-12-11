@@ -10,6 +10,7 @@ const VPN = 'https://webvpn.tsinghua.edu.cn';
 const ID = 'https://id.tsinghua.edu.cn';
 const OAUTH = 'https://oauth.tsinghua.edu.cn';
 const XK = 'https://zhjwxk.cic.tsinghua.edu.cn';
+const XK_ID_FORM = '/do/off/ui/auth/login/form/8172c6fdda6516b4d31be37189ecf88b/1';
 const XK_MOUNT = '/http/77726476706e69737468656265737421eaff4b8b3f3b2653770bc7b88b5c2d320506b1aec738590a49ba';
 const ID_MOUNT = '/https/77726476706e69737468656265737421f9f30f8834396657761d88e29d51367bcfe7';
 const secret = 'anonymous-fixture';
@@ -34,12 +35,32 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
     const fields = new URLSearchParams(String(init?.body || ''));
     const headers = new Headers(init?.headers);
     if (url.origin === VPN && url.pathname === '/login') {
-      if (handoff !== 'anchor') return new Response('Unavailable', { status: 503 });
+      if (!['anchor', 'sso-recovery'].includes(handoff)) return new Response('Unavailable', { status: 503 });
       return new Response(null, { status: 302, headers: { Location: OAUTH + '/start', 'set-cookie': 'vpn_only=mock; Secure; Path=/' } });
     }
     if (url.origin === OAUTH && url.pathname === '/start') {
       assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
-      return new Response(null, { status: 302, headers: { Location: ID + '/form' } });
+      return new Response(null, { status: 302, headers: { Location: ID + (handoff === 'sso-recovery' ? '/gateway-sso' : '/form') } });
+    }
+    if (url.origin === ID && (url.pathname === '/gateway-sso' || url.pathname === XK_ID_FORM)) {
+      if (handoff === 'anchor') return response(`<span id="sm2publicKey">${keys[1].publicKey}</span>`);
+      assert.equal(handoff, 'sso-recovery');
+      assert.match(headers.get('cookie') || '', /direct_id_only=mock/);
+      assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
+      const purpose = url.pathname === XK_ID_FORM ? 'selection' : 'gateway';
+      return response('<form action="/do/off/ui/auth/login/checkSingle">'
+        + `<input type="hidden" name="purpose" value="${purpose}">`
+        + '<input type="hidden" name="i_rememberme" value="on"></form>');
+    }
+    if (url.origin === ID && url.pathname.endsWith('/auth/login/checkSingle')) {
+      assert.equal(handoff, 'sso-recovery');
+      assert.match(headers.get('cookie') || '', /direct_id_only=mock/);
+      assert.equal(headers.get('origin'), ID);
+      assert.ok(fields.get('fingerPrint'));
+      for (const field of ['i_pass', 'i_rememberme', 'fingerGenPrint']) assert.ok(!fields.has(field));
+      if (fields.get('purpose') === 'gateway') return Response.redirect(VPN + '/callback');
+      assert.equal(fields.get('purpose'), 'selection');
+      return Response.redirect(XK + '/welcome?ticket=fixture');
     }
     if (url.origin === ID && ['/form', '/selection-form'].includes(url.pathname)) {
       if (wrappedId) assert.doesNotMatch(headers.get('cookie') || '', /direct_id_only=/);
@@ -83,7 +104,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
         : Response.json({ result: 'failure' });
     }
     if (url.origin === ID && url.pathname === '/after-otp') {
-      if (['selection', 'expired', 'homepage-redirect', 'recoverable', 'recoverable-existing'].includes(handoff)) return Response.redirect(XK + '/welcome');
+      if (['selection', 'expired', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'sso-recovery'].includes(handoff)) return Response.redirect(XK + '/welcome');
       if (handoff === 'blank-landing') return Response.redirect(XK + '/welcome?ticket=fixture');
       if (handoff === 'indirect-ticket') {
         const service = encodeURIComponent(XK + '/welcome');
@@ -130,7 +151,7 @@ async function fixture(fn: (origin: string, requests: URL[]) => Promise<void>, h
       assert.doesNotMatch(headers.get('cookie') || '', /(?:direct|wrapped)_id_only=|nx_session=/);
       if (!wrappedXk) assert.doesNotMatch(headers.get('cookie') || '', /vpn_only=/);
       assert.equal(headers.get('referer'), wire.origin + wire.pathname);
-      const needsRecovery = handoff === 'recoverable' && selectionOpened === 1;
+      const needsRecovery = (handoff === 'recoverable' && selectionOpened === 1) || (handoff === 'sso-recovery' && !wrappedXk);
       if (url.searchParams.get('m') === 'main') {
         return needsRecovery || ['expired', 'homepage-redirect'].includes(handoff) ? Response.redirect(XK + '/') : response(landing);
       }
@@ -288,7 +309,7 @@ test('an unavailable direct login does not start WebVPN without explicit selecti
   }, 'direct-unavailable');
 });
 
-for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
+for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect', 'recoverable', 'recoverable-existing', 'sso-recovery', 'incomplete', 'expired', 'rejected-password', 'expired-methods']) {
   test(`handles the ${handoff} authentication response`, async () => {
     await fixture(async (origin, requests) => {
       let cookie = '';
@@ -325,7 +346,14 @@ for (const handoff of ['selection', 'blank-landing', 'indirect-ticket', 'homepag
       assert.deepEqual(resumed, { ...verify, webvpnVerified: false });
       const response = await post('/api/2fa', { method: 'totp', code: '123456' });
       const result = await response.json();
-      if (['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect'].includes(handoff)) {
+      if (handoff === 'sso-recovery') {
+        assert.equal(response.status, 200);
+        assert.equal(result.step, 'ready');
+        assert.equal(requests.filter(url => url.pathname === '/b/doubleAuth/login').length, 2);
+        assert.equal(requests.filter(url => url.pathname.endsWith('/auth/login/check')).length, 1);
+        assert.equal(requests.filter(url => url.pathname.endsWith('/auth/login/checkSingle')).length, 2);
+        assert.ok(requests.some(url => url.pathname === XK_MOUNT + '/welcome' && url.searchParams.get('ticket') === 'fixture'));
+      } else if (['selection', 'blank-landing', 'indirect-ticket', 'homepage-redirect'].includes(handoff)) {
         assert.equal(response.status, 200);
         assert.equal(result.step, 'ready');
         assert.equal(result.semester, '2099-2100-1');

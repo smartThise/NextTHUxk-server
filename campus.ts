@@ -7,6 +7,9 @@ const SELECTION_SERVICE = '/xkBks.vxkBksXkbBs.do';
 const VPN = 'https://webvpn.tsinghua.edu.cn';
 const ID = 'https://id.tsinghua.edu.cn';
 const LOGIN = `${ID}/do/off/ui/auth/login/check`;
+const ID_CONFIRM_PATH = '/do/off/ui/auth/login/checkSingle';
+const SELECTION_ID_FORM = `${ID}/do/off/ui/auth/login/form/8172c6fdda6516b4d31be37189ecf88b/1`;
+const VPN_LOGIN = `${VPN}/login?oauth_login=true`;
 const OAUTH = 'https://oauth.tsinghua.edu.cn';
 const ORIGINS = new Set([SELECTION, VPN, ID, OAUTH]);
 // Public WebVPN encoding of zhjwxk.cic.tsinghua.edu.cn. Its upstream uses HTTP.
@@ -302,7 +305,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
   }
   async function start(session: Session, route: 'direct' | 'webvpn') {
     if (route === 'webvpn') {
-      challenge(session, await follow(session, `${VPN}/login?oauth_login=true`));
+      challenge(session, await follow(session, VPN_LOGIN));
       return;
     }
     try {
@@ -396,7 +399,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     await confirmSelection(session, base, reply, html);
     return true;
   }
-  function callbackTarget(session: Session, reply: Reply, html: string, successPage: boolean) {
+  function callbackTarget(session: Session, reply: Reply, html: string, successPage: boolean, service = session.stage) {
     const nodes = parseDocument(html).children;
     const targets = DomUtils.findAll(el => el.name === 'a' && Boolean(el.attribs.href), nodes).map(el => el.attribs.href);
     const refresh = DomUtils.findOne(el => el.name === 'meta' && el.attribs['http-equiv']?.toLowerCase() === 'refresh', nodes);
@@ -415,9 +418,66 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     const selection = selectionTargets.find(url => url.searchParams.has('ticket'))
       ?? selectionTargets.find(url => !url.pathname.endsWith('/xklogin.do'))
       ?? (successPage ? selectionTargets[0] : undefined);
-    if (session.stage === 'selection') return selection;
+    if (service === 'selection') return selection;
     const gateway = callbacks.filter(url => (url.origin === VPN || url.origin === OAUTH) && !selectionCallbackBase(url));
     return gateway.find(url => /ticket|callback/i.test(url.href)) ?? gateway[0];
+  }
+  const identitySuccess = (html: string) => /登录成功|正在重定向|login (?:was )?successful/i.test(html);
+
+  async function continueIdentitySession(session: Session, reply: Reply) {
+    const base = identityBase(new URL(reply.url));
+    if (!base || reply.status !== 200) return reply;
+    const html = text(reply);
+    if (keyNode(html)) return reply;
+    const nodes = parseDocument(html).children;
+    const form = DomUtils.findOne(el => el.name === 'form'
+      && Boolean(el.attribs.action?.includes(ID_CONFIRM_PATH)), nodes);
+    if (!form) return reply;
+    const action = identityURL(form.attribs.action, base, reply.url);
+    if (action.origin + action.pathname !== base + ID_CONFIRM_PATH) return reply;
+    const ignored = new Set(['i_user', 'i_pass', 'sm2pass', 'password', 'singlelogin', 'devicename', 'i_rememberme', 'radioval', 'fingergenprint', 'fingergenprint3']);
+    const inputs = DomUtils.findAll(el => el.name === 'input' && el.attribs.type?.toLowerCase() === 'hidden'
+      && Boolean(el.attribs.name) && !ignored.has(el.attribs.name.toLowerCase()), form.children);
+    const fields = Object.fromEntries(inputs.map(el => [el.attribs.name, el.attribs.value ?? '']));
+    fields.fingerPrint = session.finger;
+    const confirmed = await post(session, action.href, fields, { Origin: action.origin, Referer: reply.url });
+    return confirmed.redirect ? follow(session, confirmed.redirect, confirmed.url) : confirmed;
+  }
+
+  function isVpnPortal(reply: Reply, html: string) {
+    const url = new URL(reply.url);
+    return url.origin === VPN && !identityBase(url) && !selectionBase(url)
+      && url.pathname !== '/login' && /WebVPN|资源站点/i.test(html) && !keyNode(html);
+  }
+
+  async function resumeWebvpn(session: Session) {
+    const result = await continueIdentitySession(session, await follow(session, VPN_LOGIN));
+    const html = text(result);
+    if (isVpnPortal(result, html)) return;
+    const callback = callbackTarget(session, result, html, identitySuccess(html), 'vpn');
+    if (callback && !keyNode(html)) {
+      const portal = await follow(session, callback.href, result.url);
+      if (isVpnPortal(portal, text(portal))) return;
+    }
+    throw new HttpError(401, '清华暂未把现有身份会话接入 WebVPN。');
+  }
+
+  async function resumeSelectionWithSso(session: Session, connectWebvpn: boolean) {
+    const previousBase = session.base;
+    if (connectWebvpn) await resumeWebvpn(session);
+    session.base = vpnSelection;
+    try {
+      // Keep ID on its public host so the just-verified identity cookies stay in scope.
+      const entry = await continueIdentitySession(session, await follow(session, SELECTION_ID_FORM));
+      const html = text(entry);
+      const callback = callbackTarget(session, entry, html, identitySuccess(html), 'selection');
+      if (!selectionBase(new URL(entry.url)) && !callback) {
+        throw new HttpError(401, '清华未向当前会话签发教务回跳。');
+      }
+      await completeSelection(session, entry, html, callback);
+    } finally {
+      if (session.step !== 'ready') session.base = previousBase;
+    }
   }
   async function enterSelection(session: Session, base: string) {
     session.stage = 'selection';
@@ -439,7 +499,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       page = text(landing);
       base = selectionBase(campusURL(landing.url)) ?? base;
       if (selectionHome(page)) break;
-      target = callbackTarget(session, landing, page, /登录成功|正在重定向|login (?:was )?successful/i.test(page));
+      target = callbackTarget(session, landing, page, identitySuccess(page), 'selection');
     }
     await confirmSelection(session, base, landing, page);
   }
@@ -447,16 +507,33 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
     if (!canReconnectSelection(session)) throw new HttpError(409, '没有可重连的教务会话，请重新登录。');
     session.selectionRecovery = false;
     try {
+      let ssoFailure: HttpError | undefined;
       try {
         await confirmSelection(session, session.base);
         return;
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 401) throw error;
       }
-      const landing = await follow(session, session.base + '/xklogin.do');
-      const html = text(landing);
-      const callback = callbackTarget(session, landing, html, /登录成功|正在重定向|login (?:was )?successful/i.test(html));
-      await completeSelection(session, landing, html, callback);
+      if (session.base === SELECTION) {
+        try {
+          await resumeSelectionWithSso(session, true);
+          return;
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.retryAfter) throw error;
+          ssoFailure = error;
+        }
+      }
+      try {
+        const landing = await follow(session, session.base + '/xklogin.do');
+        const html = text(landing);
+        const callback = callbackTarget(session, landing, html, identitySuccess(html));
+        await completeSelection(session, landing, html, callback);
+      } catch (error) {
+        if (ssoFailure && error instanceof HttpError && !error.retryAfter) {
+          throw new HttpError(error.status, `${error.message} ${ssoFailure.message}`);
+        }
+        throw error;
+      }
     } catch (error) {
       if (error instanceof HttpError && error.retryAfter) session.selectionRecovery = true;
       throw error;
@@ -465,7 +542,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
   async function finishLogin(session: Session, reply: Reply, verified = false) {
     const html = text(reply);
     if (await acceptSelection(session, reply, html)) return;
-    const successPage = /登录成功|正在重定向|login (?:was )?successful/i.test(html);
+    const successPage = identitySuccess(html);
     if (!successPage && !verified) {
       const nodes = parseDocument(html).children;
       const note = DomUtils.findOne(el => el.attribs.id === 'msg_note', nodes);
@@ -486,7 +563,7 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       return;
     }
     const finalUrl = campusURL(reply.url);
-    const atVpnPortal = finalUrl.origin === VPN && /WebVPN|资源站点/i.test(html);
+    const atVpnPortal = isVpnPortal(reply, html);
     const callback = successPage || verified ? callbackTarget(session, reply, html, successPage) : undefined;
     const landedInSelection = Boolean(selectionBase(finalUrl));
     if (!successPage && !atVpnPortal && !callback && !(verified && landedInSelection)) {
@@ -501,6 +578,12 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       const landing = await follow(session, callback.href, reply.url);
       if (await acceptSelection(session, landing, text(landing))) return;
     } else if (!atVpnPortal) throw new HttpError(502, '身份认证未返回可用的 WebVPN 回跳地址。');
+    try {
+      await resumeSelectionWithSso(session, false);
+      return;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.retryAfter) throw error;
+    }
     await enterSelection(session, vpnSelection);
   }
   async function submitPassword(session: Session, id: string, ciphertext: string) {
@@ -546,7 +629,16 @@ export function createCampus(fetchUpstream: Fetch = fetch) {
       }
       const referer = session.otpReferer || ID;
       const base = identityBase(new URL(referer)) || ID;
-      await finishLogin(session, await follow(session, identityURL(redirectUrl, base, referer).href, referer), true);
+      try {
+        await finishLogin(session, await follow(session, identityURL(redirectUrl, base, referer).href, referer), true);
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.retryAfter || session.stage !== 'selection' || session.base !== SELECTION) throw error;
+        try { await resumeSelectionWithSso(session, true); }
+        catch (ssoError) {
+          if (!(ssoError instanceof HttpError) || ssoError.retryAfter) throw ssoError;
+          throw new HttpError(error.status, `${error.message} ${ssoError.message}`);
+        }
+      }
     } catch (error) {
       if (error instanceof HttpError && error.retryAfter) {
         throw new HttpError(error.status, `验证码已通过。下一步：${error.message}`, error.retryAfter);
